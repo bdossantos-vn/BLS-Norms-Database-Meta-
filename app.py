@@ -43,6 +43,7 @@ DENOMINATOR_OPTIONS = ["Total answering", "Total sample"]
 NOT_AVAILABLE = "Not available"
 NOT_TESTED = "Not tested"
 NA_NORM_OPTION = "NA"
+BLANK_NORM_OPTION = "Blank"
 NO_RESPONDENT_ID_OPTION = "No respondent ID / not available"
 TYPE_METADATA_VALUE_OPTION = "Type a value"
 USE_GROUPED_VARIABLE_NAME_OPTION = "Use grouped variable name"
@@ -628,8 +629,6 @@ def apply_bls_theme() -> None:
             [data-testid="stDataFrameGlideDataEditor"],
             [data-testid="stDataEditor"],
             [data-testid*="GlideDataEditor"],
-            [data-testid="stDataFrame"] *,
-            [data-testid="stDataEditor"] *,
             [class*="glideDataEditor"],
             [class*="GlideDataEditor"] {
                 --gdg-bg-cell: var(--vn-white) !important;
@@ -657,9 +656,32 @@ def apply_bls_theme() -> None:
                 color: var(--vn-black) !important;
             }
 
+            [data-testid="stDataFrame"] *,
+            [data-testid="stDataEditor"] * {
+                color-scheme: light !important;
+            }
+
+            [data-testid="stDataFrame"] input,
+            [data-testid="stDataFrame"] textarea,
+            [data-testid="stDataFrame"] [contenteditable="true"],
+            [data-testid="stDataEditor"] input,
+            [data-testid="stDataEditor"] textarea,
+            [data-testid="stDataEditor"] [contenteditable="true"] {
+                background: var(--vn-white) !important;
+                color: var(--vn-black) !important;
+                caret-color: var(--vn-black) !important;
+            }
+
             [data-testid="stDataFrame"] canvas,
             [data-testid="stDataEditor"] canvas {
                 background: var(--vn-white) !important;
+            }
+
+            [data-testid="stCaptionContainer"],
+            [data-testid="stCaptionContainer"] *,
+            [data-testid="stMarkdownContainer"] small,
+            [data-testid="stMarkdownContainer"] small * {
+                color: var(--vn-black) !important;
             }
 
             .vn-norm-table-wrap {
@@ -1105,17 +1127,21 @@ def load_norm_mapping_settings() -> dict[str, str]:
     except (json.JSONDecodeError, OSError):
         return {}
 
-    return {
-        normalize_answer(source) or str(source): normalize_answer(target) or NA_NORM_OPTION
-        for source, target in data.items()
-    }
+    settings: dict[str, str] = {}
+    for source, target in data.items():
+        normalized_source = normalize_answer(source) or str(source)
+        normalized_target = normalize_answer(target)
+        if not normalized_source or not normalized_target or normalized_target == BLANK_NORM_OPTION:
+            continue
+        settings[normalized_source] = normalized_target
+    return settings
 
 
 def save_norm_mapping_settings(settings: dict[str, str]) -> None:
     clean_settings = {
         source: target
         for source, target in settings.items()
-        if normalize_answer(target)
+        if normalize_answer(target) and normalize_answer(target) != BLANK_NORM_OPTION
     }
     NORM_MAPPING_PATH.write_text(json.dumps(clean_settings, indent=2, sort_keys=True) + "\n")
 
@@ -2168,6 +2194,8 @@ def resolved_norm_from_audit_row(row: dict) -> str | None:
     variable = normalize_answer(row.get("Variable Name"))
     custom_norm = normalize_answer(row.get("Custom norm/benchmark"))
     selected_norm = normalize_answer(row.get("Norm / benchmark"))
+    if selected_norm == BLANK_NORM_OPTION:
+        selected_norm = ""
     if selected_norm == NA_NORM_OPTION:
         return NA_NORM_OPTION
     if bool(row.get("Use variable name")) and variable:
@@ -2189,6 +2217,7 @@ def build_norm_catalog(
         if (
             normalized_target
             and normalized_target.upper() != NA_NORM_OPTION
+            and normalized_target != BLANK_NORM_OPTION
             and normalized_target not in catalog
         ):
             catalog.append(normalized_target)
@@ -2198,6 +2227,7 @@ def build_norm_catalog(
         if (
             normalized_target
             and normalized_target.upper() != NA_NORM_OPTION
+            and normalized_target != BLANK_NORM_OPTION
             and normalized_target not in catalog
         ):
             catalog.append(normalized_target)
@@ -2337,7 +2367,7 @@ def build_norm_audit_frame(
         selected_existing_norm = (
             selected_norm
             if selected_norm in norm_catalog or selected_norm == NA_NORM_OPTION
-            else ""
+            else BLANK_NORM_OPTION
         )
         custom_norm = (
             selected_norm
@@ -2548,7 +2578,7 @@ def included_norm_mappings(audit_mappings: dict[str, str]) -> dict[str, str]:
     return {
         variable: norm
         for variable, norm in audit_mappings.items()
-        if norm and norm != NA_NORM_OPTION
+        if norm and norm not in {NA_NORM_OPTION, BLANK_NORM_OPTION}
     }
 
 
@@ -3200,6 +3230,7 @@ def database_variable_name_options(
         if (
             not option
             or option.upper() == NA_NORM_OPTION
+            or option == BLANK_NORM_OPTION
             or is_default_na_metadata_variable(option)
             or option in options
         ):
@@ -8307,7 +8338,7 @@ def main() -> None:
                 st.subheader("Norm / benchmark audit")
                 st.caption(
                     "The app only suggests norms that already exist. If no saved norm "
-                    "is similar enough, the suggestion is NA and the norm is left blank "
+                    "is similar enough, the suggestion is NA and the norm is set to Blank "
                     "so you can choose an existing norm, mark it NA, type a new norm "
                     "name, or use the uploaded variable name."
                 )
@@ -8325,7 +8356,7 @@ def main() -> None:
                     upload_saved_norm_mappings,
                     prior_norm_rules,
                 )
-                norm_options = ["", NA_NORM_OPTION, *norm_catalog]
+                norm_options = [BLANK_NORM_OPTION, NA_NORM_OPTION, *norm_catalog]
                 pending_box_score_settings = st.session_state.get(
                     "norm_audit_pending_box_score_settings",
                     {},
@@ -8421,7 +8452,7 @@ def main() -> None:
                             "Norm / benchmark",
                             options=norm_options,
                             required=False,
-                            help="Existing saved norms only. Leave blank for a new, unresolved question.",
+                            help="Existing saved norms only. Use Blank for a new, unresolved question.",
                             width=220,
                         ),
                         "Use variable name": st.column_config.CheckboxColumn(
