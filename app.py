@@ -3030,7 +3030,7 @@ def render_response_choice_review(
             if unmatched_choices:
                 for source_choice in unmatched_choices:
                     source_key = hashlib.sha1(
-                        f"{audit_signature}|{norm}|{source_choice}".encode("utf-8")
+                        f"{audit_signature}|{question}|{norm}|{source_choice}".encode("utf-8")
                     ).hexdigest()[:12]
                     treatment = st.selectbox(
                         f"`{source_choice}` treatment",
@@ -3080,7 +3080,7 @@ def render_response_choice_review(
                 )
                 edited_order = st.data_editor(
                     order_frame,
-                    key=f"response_choice_order_{audit_signature}_{setting_key(norm)}",
+                    key=f"response_choice_order_{audit_signature}_{setting_key(question)}_{setting_key(norm)}",
                     use_container_width=True,
                     hide_index=True,
                     num_rows="fixed",
@@ -7720,8 +7720,6 @@ def norm_database_records_display(records: list[dict]) -> pd.DataFrame:
 
 
 def render_norm_history_controls() -> None:
-    st.subheader("Version history")
-
     history_entries = load_norm_history_index()
     if not history_entries:
         st.info("No dataset restore points are available yet.")
@@ -7738,7 +7736,7 @@ def render_norm_history_controls() -> None:
 
     preview_manifest_path = norm_history_manifest_path(selected_version)
     preview_records = read_manifest_records(preview_manifest_path)
-    st.markdown("**Saved datasets in selected version**")
+    st.markdown("**Datasets in this previous snapshot**")
     if preview_records:
         render_vn_table(norm_database_records_display(preview_records))
     elif preview_manifest_path.exists():
@@ -7790,12 +7788,14 @@ def render_saved_datasets_tab() -> None:
     records = load_norm_database_manifest()
     ensure_norm_history_baseline(records)
     render_persistence_status()
-    render_norm_history_controls()
 
     if not records:
         st.info("No saved norm datasets are available yet.")
+        with st.expander("Version history (restore a previous snapshot)", expanded=False):
+            render_norm_history_controls()
         return
 
+    st.markdown("**Currently active datasets**")
     render_vn_table(norm_database_records_display(records))
 
     selected_record = st.selectbox(
@@ -7804,6 +7804,8 @@ def render_saved_datasets_tab() -> None:
         format_func=saved_dataset_option_label,
     )
     if not selected_record:
+        with st.expander("Version history (restore a previous snapshot)", expanded=False):
+            render_norm_history_controls()
         return
 
     with st.expander("Remove selected saved dataset", expanded=False):
@@ -7990,6 +7992,9 @@ def render_saved_datasets_tab() -> None:
             st.success(message)
         else:
             st.error(message)
+
+    with st.expander("Version history (restore a previous snapshot)", expanded=False):
+        render_norm_history_controls()
 
 
 def load_saved_norm_tables() -> pd.DataFrame:
