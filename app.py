@@ -398,6 +398,73 @@ def apply_bls_theme() -> None:
                 --vn-gray-100: #f1f2f5;
                 --vn-gray-200: #e2e5ea;
                 --vn-gray-400: #8a8f98;
+                --gdg-bg-cell: #ffffff;
+                --gdg-bg-cell-medium: #ffffff;
+                --gdg-bg-bubble: #ffffff;
+                --gdg-bg-bubble-selected: #f1f2f5;
+                --gdg-bg-header: #f8f8fa;
+                --gdg-bg-header-hovered: #f1f2f5;
+                --gdg-bg-header-has-focus: #f8f8fa;
+                --gdg-text-dark: #000000;
+                --gdg-text-medium: #333333;
+                --gdg-text-light: #666666;
+                --gdg-text-header: #000000;
+                --gdg-text-group-header: #000000;
+                --gdg-text-bubble: #000000;
+                --gdg-border-color: #e2e5ea;
+                --gdg-horizontal-border-color: #e2e5ea;
+                --gdg-accent-color: #ff005c;
+                --gdg-accent-fg: #ffffff;
+                --gdg-link-color: #ff005c;
+                color-scheme: only light !important;
+            }
+
+            html,
+            body {
+                color-scheme: only light !important;
+                background-color: #ffffff !important;
+                color: #000000 !important;
+            }
+
+            .glide-select,
+            .glide-select *,
+            .glide-select input,
+            .glide-select [role="combobox"],
+            .glide-select [role="listbox"],
+            .glide-select [role="listbox"] *,
+            .glide-select [role="option"],
+            .glide-select [role="option"] *,
+            .gdg-multi-select,
+            .gdg-multi-select *,
+            .gdg-multi-select [role="listbox"],
+            .gdg-multi-select [role="option"],
+            .gdg-multi-select [role="option"] * {
+                background-color: #ffffff !important;
+                color: #000000 !important;
+                -webkit-text-fill-color: #000000 !important;
+            }
+
+            .glide-select input,
+            .gdg-multi-select input {
+                caret-color: #000000 !important;
+            }
+
+            .glide-select input::placeholder,
+            .gdg-multi-select input::placeholder {
+                color: #8a8f98 !important;
+                opacity: 1 !important;
+                -webkit-text-fill-color: #8a8f98 !important;
+            }
+
+            .glide-select [role="option"][aria-selected="true"],
+            .glide-select [role="option"][aria-selected="true"] *,
+            .glide-select [role="option"]:hover,
+            .glide-select [role="option"]:hover *,
+            .gdg-multi-select [role="option"][aria-selected="true"],
+            .gdg-multi-select [role="option"]:hover {
+                background-color: #f1f2f5 !important;
+                color: #000000 !important;
+                -webkit-text-fill-color: #000000 !important;
             }
 
             html, body, [class*="css"] {
@@ -608,6 +675,91 @@ def apply_bls_theme() -> None:
                 fill: var(--vn-black) !important;
             }
 
+            div[data-baseweb="popover"],
+            div[data-baseweb="popover"] *,
+            ul[data-baseweb="menu"],
+            ul[data-baseweb="menu"] *,
+            div[data-baseweb="menu"],
+            div[data-baseweb="menu"] *,
+            #portal [class*="gdg-"],
+            #portal [class*="gdg-"] *,
+            #portal [class*="-menu"],
+            #portal [class*="-menu"] *,
+            #portal [class*="-option"],
+            #portal [class*="-option"] *,
+            [role="listbox"],
+            [role="listbox"] *,
+            [role="option"],
+            [role="option"] *,
+            li[role="option"] {
+                background: #ffffff !important;
+                color: #000000 !important;
+                -webkit-text-fill-color: #000000 !important;
+            }
+
+            div[data-baseweb="popover"] input,
+            div[data-baseweb="menu"] input,
+            #portal input,
+            [role="listbox"] input {
+                background: #ffffff !important;
+                color: #000000 !important;
+                caret-color: #000000 !important;
+                -webkit-text-fill-color: #000000 !important;
+            }
+
+            div[data-baseweb="popover"] input::placeholder,
+            div[data-baseweb="menu"] input::placeholder,
+            #portal input::placeholder,
+            [role="listbox"] input::placeholder {
+                color: #8a8f98 !important;
+                opacity: 1 !important;
+                -webkit-text-fill-color: #8a8f98 !important;
+            }
+
+            [role="option"][aria-selected="true"],
+            [role="option"][aria-selected="true"] *,
+            li[role="option"][aria-selected="true"],
+            [role="option"][data-highlighted="true"],
+            [role="option"][data-highlighted="true"] *,
+            [role="option"]:hover,
+            [role="option"]:hover *,
+            li[role="option"]:hover {
+                background: #f1f2f5 !important;
+                color: #000000 !important;
+                -webkit-text-fill-color: #000000 !important;
+            }
+
+            body > div[class*="gdg-"],
+            body > div[class*="gdg-"] *,
+            [class*="gdg-multi-select"],
+            [class*="gdg-multi-select"] *,
+            [class*="gdg-input"],
+            [class*="gdg-input"] *,
+            [class*="gdg-edit-"],
+            [class*="gdg-edit-"] *,
+            [class*="gdg-clip-region"],
+            [class*="gdg-clip-region"] * {
+                background-color: #ffffff !important;
+                color: #000000 !important;
+                -webkit-text-fill-color: #000000 !important;
+            }
+
+            select,
+            select.glide-select,
+            select.gdg-multi-select,
+            [class*="gdg-"] select,
+            select option,
+            select.glide-select option,
+            select.gdg-multi-select option,
+            [class*="gdg-"] select option,
+            optgroup,
+            optgroup option {
+                background-color: #ffffff !important;
+                color: #000000 !important;
+                color-scheme: light !important;
+                -webkit-text-fill-color: #000000 !important;
+            }
+
             [data-testid="stMain"] [data-testid="stFileUploader"] section,
             [data-testid="stMain"] [data-testid="stFileUploaderDropzone"],
             [data-testid="stMain"] [data-testid="stFileUploaderFile"],
@@ -644,16 +796,26 @@ def apply_bls_theme() -> None:
                 --gdg-text-medium: #333333 !important;
                 --gdg-text-light: #666666 !important;
                 --gdg-text-header: var(--vn-black) !important;
+                --gdg-text-header-selected: var(--vn-black) !important;
                 --gdg-text-group-header: var(--vn-black) !important;
                 --gdg-border-color: var(--vn-gray-200) !important;
                 --gdg-horizontal-border-color: var(--vn-gray-200) !important;
                 --gdg-accent-color: var(--vn-red) !important;
-                --gdg-accent-fg: var(--vn-white) !important;
+                --gdg-accent-fg: var(--vn-black) !important;
                 --gdg-fg-icon-header: var(--vn-black) !important;
                 --gdg-bg-icon-header: transparent !important;
                 color-scheme: light !important;
-                background: var(--vn-white) !important;
                 color: var(--vn-black) !important;
+            }
+
+            [data-testid="stDataFrame"],
+            [data-testid="stDataEditor"] {
+                background: var(--vn-white) !important;
+            }
+
+            .dvn-scroller.stDataFrameGlideDataEditor,
+            .dvn-scroller[class*="GlideDataEditor"] {
+                background: transparent !important;
             }
 
             [data-testid="stDataFrame"] *,
