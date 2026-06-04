@@ -2,4 +2,5 @@ __pycache__/
 .DS_Store
 .venv/
 .env
+.streamlit/secrets.toml
 norm_database/
