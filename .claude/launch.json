@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "bls-app",
+      "runtimeExecutable": "/Users/bdossantos/Documents/BLS Norms Database (Meta)/.venv/bin/streamlit",
+      "runtimeArgs": ["run", "app.py", "--server.headless", "true", "--server.port", "8533"],
+      "port": 8533
+    }
+  ]
+}

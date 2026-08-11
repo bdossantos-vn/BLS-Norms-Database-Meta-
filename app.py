@@ -37,6 +37,24 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+from bls_snowflake import (
+    SNOWFLAKE_RESPONDENT_ID_COLUMN,
+    build_survey_options,
+    get_snowflake_session,
+    ingest_snowflake_dataframe,
+    load_available_surveys,
+    run_survey_query,
+)
+from bls_meta import classify_study as classify_meta_study, is_meta_study
+from bls_autopopulate import (
+    classify_question,
+    detect_scale_archetype,
+    load_overrides,
+    save_override,
+    clear_overrides,
+)
+import bls_norm_pool as norm_pool
+
 
 DEFAULT_DENOMINATOR = "Total answering"
 DENOMINATOR_OPTIONS = ["Total answering", "Total sample"]
@@ -91,6 +109,7 @@ NORM_DATASET_RESPONSE_CHOICE_SETTINGS_SHEET = "Response Choice Settings"
 DUPLICATE_RESPONDENT_ID_OVERLAP_THRESHOLD = 0.8
 SIGNIFICANCE_ALPHA = 0.05
 NORM_EXPORT_VERSION = "google-sheets-ppt-fonts-v1"
+RESPONSE_CHOICE_REVIEW_VERSION = "nets-v2"
 EXCEL_CHART_AXIS_FONT_SIZE = 1300
 EXCEL_CHART_LABEL_FONT_SIZE = 1500
 EXCEL_CHART_LEGEND_FONT_SIZE = 1400
@@ -108,10 +127,10 @@ SMART_TABLES_LAYOUT = "BLS / Smart Tables layout"
 RESPONDENT_ROWS_LAYOUT = "Standard respondent table"
 DATA_LAYOUT_OPTIONS = [SMART_TABLES_LAYOUT, RESPONDENT_ROWS_LAYOUT]
 PAGE_NAMES = [
-    "Survey Question Audit",
-    "Denominators",
-    "Norm tables",
-    "Saved datasets",
+    "Dashboard",
+    "Add Studies",
+    "Norms Database",
+    "Settings",
 ]
 QUESTION_TYPES = [
     "Single-Select",
@@ -158,6 +177,7 @@ DEFAULT_VARIABLE_BLACKLIST = [
     "Q_StraightliningQuestions",
     "Q_UnansweredPercentage",
     "Q_UnansweredQuestions",
+    SNOWFLAKE_RESPONDENT_ID_COLUMN,
 ]
 DEFAULT_BLACKLIST_PREFIXES = [
     "Q_RelevantID",
@@ -197,6 +217,7 @@ RESPONDENT_ID_CANDIDATES = [
     "panelist_id",
     "uuid",
     "c_key",
+    SNOWFLAKE_RESPONDENT_ID_COLUMN,
 ]
 NORM_FILTER_FIELDS = [
     ("Project", ["project"]),
@@ -214,6 +235,23 @@ NORM_FILTER_SESSION_PREFIX = "norm_filter_"
 UPLOAD_WORKBOOK_SESSION_KEY = "survey_excel_workbook_upload"
 ACTIVE_WORKBOOK_NAME_SESSION_KEY = "active_workbook_name"
 ACTIVE_WORKBOOK_BYTES_SESSION_KEY = "active_workbook_bytes"
+ACTIVE_SNOWFLAKE_DATA_SESSION_KEY = "active_snowflake_data"
+ACTIVE_SNOWFLAKE_SOURCE_NAME_SESSION_KEY = "active_snowflake_source_name"
+ACTIVE_SNOWFLAKE_SURVEY_KEY_SESSION_KEY = "active_snowflake_survey_key"
+ACTIVE_SNOWFLAKE_QUESTION_LABELS_SESSION_KEY = "active_snowflake_question_labels"
+ACTIVE_SNOWFLAKE_REMOVED_COLUMNS_SESSION_KEY = "active_snowflake_removed_columns"
+ACTIVE_SNOWFLAKE_LOADED_AT_SESSION_KEY = "active_snowflake_loaded_at"
+SNOWFLAKE_BULK_STAGE_SESSION_KEY = "snowflake_bulk_stage_projects"
+SNOWFLAKE_ASSIGNMENT_EDITOR_VERSION_SESSION_KEY = "snowflake_assignment_editor_version"
+SNOWFLAKE_SELECTED_GROUP_SESSION_KEY = "snowflake_selected_project_type_group"
+SNOWFLAKE_ASSIGNMENT_DECISIONS = [
+    "Needs decision",
+    "Use assigned norm",
+    "Create new norm",
+    "Filter only",
+    "Exclude",
+]
+SNOWFLAKE_AUTO_ASSIGNMENT_CONFIDENCE = 10
 LIKERT_PATTERNS = [
     "strongly disagree",
     "disagree",
@@ -1104,6 +1142,16 @@ def apply_bls_theme() -> None:
     )
 
 
+def render_update_banner() -> None:
+    """Prominent do-not-use notice shown on every page during data updates."""
+    st.error(
+        "🚧 **DATA UPDATE IN PROGRESS — DO NOT USE.** "
+        "Norms and benchmarks are being rebuilt and **will NOT match reports** right now. "
+        "Do not use this tool for any report or decision until this notice is removed.",
+        icon="🚧",
+    )
+
+
 def render_bls_header() -> None:
     logo_html = ""
     encoded_logo = logo_base64()
@@ -1131,7 +1179,7 @@ def render_bls_header() -> None:
 
 
 def render_page_navigation(page_index: int, review_mode: bool = False) -> None:
-    page_sequence = [2, 3] if review_mode else list(range(len(PAGE_NAMES)))
+    page_sequence = [2] if review_mode else list(range(len(PAGE_NAMES)))
     if page_index in page_sequence:
         sequence_position = page_sequence.index(page_index)
         previous_index = page_sequence[sequence_position - 1] if sequence_position > 0 else -1
@@ -1400,10 +1448,77 @@ def normalize_response_choice_settings(data: object) -> dict[str, dict]:
                 if choice and choice not in order:
                     order.append(choice)
 
-        if mappings or order:
+        ignored: list[str] = []
+        raw_ignored = setting.get("ignored", setting.get("ignored_choices", []))
+        if isinstance(raw_ignored, list):
+            for value in raw_ignored:
+                choice = normalize_answer(value)
+                if choice and choice not in ignored:
+                    ignored.append(choice)
+
+        include_individuals: list[str] = []
+        raw_include_individuals = setting.get("include_individuals", [])
+        if isinstance(raw_include_individuals, list):
+            for value in raw_include_individuals:
+                choice = normalize_answer(value)
+                if choice and choice not in include_individuals:
+                    include_individuals.append(choice)
+
+        nets: dict[str, list[str]] = {}
+        raw_nets = setting.get("nets", setting.get("buckets", {}))
+        if isinstance(raw_nets, dict):
+            for net_label, raw_choices in raw_nets.items():
+                label = normalize_answer(net_label)
+                if not label:
+                    continue
+                if isinstance(raw_choices, str):
+                    raw_choices = [raw_choices]
+                if not isinstance(raw_choices, list):
+                    continue
+                choices: list[str] = []
+                for raw_choice in raw_choices:
+                    choice = normalize_answer(raw_choice)
+                    if choice and choice not in choices:
+                        choices.append(choice)
+                if choices:
+                    nets[label] = choices
+
+        ignored_keys = {
+            normalize_alias_key(choice)
+            for choice in ignored
+            if normalize_alias_key(choice)
+        }
+        order = [
+            choice
+            for choice in order
+            if normalize_alias_key(choice) not in ignored_keys
+        ]
+        include_individuals = [
+            choice
+            for choice in include_individuals
+            if normalize_alias_key(choice) not in ignored_keys
+        ]
+        nets = {
+            net_label: [
+                choice
+                for choice in choices
+                if normalize_alias_key(choice) not in ignored_keys
+            ]
+            for net_label, choices in nets.items()
+        }
+        nets = {
+            net_label: choices
+            for net_label, choices in nets.items()
+            if choices
+        }
+
+        if mappings or order or ignored or nets or include_individuals:
             settings[normalized_norm] = {
                 "mappings": mappings,
                 "order": order,
+                "ignored": ignored,
+                "nets": nets,
+                "include_individuals": include_individuals,
             }
 
     return settings
@@ -1513,20 +1628,27 @@ def bls_response_parts(value, extra_delimiter: str = "") -> list[str]:
 
 def value_matches_response_option(value, response_option: str, extra_delimiter: str = "") -> bool:
     normalized_value = normalize_answer(value)
-    normalized_option = normalize_answer(response_option)
+    normalized_option = canonicalize_response_choice(response_option)
     if normalized_value is None or normalized_option is None:
         return False
-    if normalized_value == normalized_option:
+    if canonicalize_response_choice(normalized_value) == normalized_option:
         return True
-    return normalized_option in bls_response_parts(normalized_value, extra_delimiter)
+    parts = [canonicalize_response_choice(part) for part in bls_response_parts(normalized_value, extra_delimiter)]
+    return normalized_option in parts
 
 
 def infer_multi_select(series: pd.Series) -> bool:
     values = series.dropna().map(normalize_answer).dropna()
     if values.empty:
         return False
-    delimiter_ratio = values.map(lambda value: bool(re.search(r"[;,]", value))).mean()
-    return float(delimiter_ratio) >= 0.3
+    delimiter_mask = values.map(lambda value: bool(re.search(r"[;,]", value)))
+    delimiter_count = int(delimiter_mask.sum())
+    if delimiter_count == 0:
+        return False
+    if delimiter_count >= 2:
+        return True
+    delimiter_ratio = delimiter_count / max(len(values), 1)
+    return float(delimiter_ratio) >= 0.05
 
 
 def extract_observed_response_options(
@@ -1545,14 +1667,20 @@ def extract_observed_response_options(
             parts = [normalized] if normalized else []
 
         for part in parts:
-            if part not in choices:
-                choices.append(part)
+            canonical = canonicalize_response_choice(part)
+            if canonical and canonical not in choices and not is_response_choice_ignore_candidate(canonical):
+                choices.append(canonical)
 
     return choices
 
 
 def has_answer(value) -> bool:
-    return normalize_answer(value) is not None
+    normalized = normalize_answer(value)
+    if normalized is None:
+        return False
+    # -99 / "not answered" style codes mean the respondent was not asked / did not
+    # answer — they must not count toward "Total answering".
+    return not is_response_choice_ignore_candidate(normalized)
 
 
 def denominator_for(group_df: pd.DataFrame, question: str, denominator_setting: str) -> int | None:
@@ -1609,6 +1737,21 @@ def normalize_sort_text(value) -> str:
     return re.sub(r"\s+", " ", normalized.lower()).strip()
 
 
+# Response-choice synonyms that should collapse into one canonical choice
+# everywhere (keyed by normalized-lowercase form).
+RESPONSE_CHOICE_SYNONYMS = {
+    "unsure": "Not sure",
+    "not sure": "Not sure",
+}
+
+
+def canonicalize_response_choice(value):
+    normalized = normalize_answer(value)
+    if normalized is None:
+        return None
+    return RESPONSE_CHOICE_SYNONYMS.get(normalize_sort_text(normalized), normalized)
+
+
 def contains_phrase(normalized: str, phrase: str) -> bool:
     return re.search(rf"(?<![a-z]){re.escape(phrase)}(?![a-z])", normalized) is not None
 
@@ -1616,6 +1759,18 @@ def contains_phrase(normalized: str, phrase: str) -> bool:
 def is_exclusive_response_label(value) -> bool:
     normalized = normalize_sort_text(value)
     return any(pattern in normalized for pattern in EXCLUSIVE_RESPONSE_PATTERNS)
+
+
+def is_response_choice_ignore_candidate(value) -> bool:
+    normalized = normalize_sort_text(value)
+    if not normalized:
+        return False
+    return (
+        normalized in {"-99", "-98", "-97", "-9", "not answered", "no answer"}
+        or "not answered" in normalized
+        or "did not answer" in normalized
+        or "did not respond" in normalized
+    )
 
 
 def count_pattern_hits(values: list[str], patterns: list[str]) -> int:
@@ -1675,6 +1830,37 @@ def scale_choice_score(choice: str) -> tuple[int, int] | None:
         return (3, 0)
     if contains_phrase(normalized, "strongly disagree"):
         return (4, 0)
+    # Plain 5-point agreement (Strongly agree / Agree / Neither / Disagree / Strongly
+    # disagree). "neither agree nor disagree" is handled above as neutral (2).
+    if contains_phrase(normalized, "disagree"):
+        return (3, 0)
+    if contains_phrase(normalized, "agree"):
+        return (1, 0)
+
+    # Relevance scale (Extremely / Very / Moderately / Not that / Not at all relevant).
+    if "relevant" in normalized:
+        if "extremely" in normalized:
+            return (0, 1)
+        if "very" in normalized:
+            return (1, 1)
+        if "moderately" in normalized:
+            return (2, 1)
+        if "not that" in normalized or "not very" in normalized:
+            return (3, 1)
+        if "not at all" in normalized or "not relevant at all" in normalized:
+            return (4, 1)
+
+    # Amount scale (A lot / A great deal / A moderate amount / A little / None at all).
+    if "a great deal" in normalized:
+        return (1, 1)
+    if "a moderate amount" in normalized:
+        return (2, 1)
+    if "a lot" in normalized:
+        return (0, 1)
+    if "a little" in normalized:
+        return (3, 1)
+    if normalized in ("none at all", "not at all"):
+        return (4, 1)
 
     positive_weight = None
     if "not at all " in normalized or "very unlikely" in normalized:
@@ -2158,6 +2344,34 @@ def norm_rule_is_included(rule: dict) -> bool:
     return (normalized_value or "").lower() not in {"false", "0", "no", "n"}
 
 
+def truthy_setting(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    normalized_value = normalize_answer(value)
+    return (normalized_value or "").lower() in {"true", "1", "yes", "y"}
+
+
+def norm_rule_is_filter(rule: dict) -> bool:
+    return truthy_setting(rule.get("Filter", False))
+
+
+def is_default_filter_variable(question: str, question_label: str) -> bool:
+    question_key = normalize_alias_key(question)
+    question_label_key = normalize_alias_key(question_label)
+    for label, aliases in NORM_FILTER_FIELDS:
+        label_key = normalize_alias_key(label)
+        alias_keys = [normalize_alias_key(alias) for alias in aliases]
+        if question_key == label_key or question_label_key == label_key:
+            return True
+        if any(filter_key_matches_alias(question_key, [alias]) for alias in aliases):
+            return True
+        if any(filter_key_matches_alias(question_label_key, [alias]) for alias in aliases):
+            return True
+        if question_key in alias_keys or question_label_key in alias_keys:
+            return True
+    return False
+
+
 def load_saved_norm_rule_history() -> list[dict]:
     records = sorted(
         load_norm_database_manifest(),
@@ -2199,10 +2413,11 @@ def load_saved_norm_rule_history() -> list[dict]:
                 {
                     "Dataset ID": dataset_id,
                     "Saved at": record.get("saved_at", NOT_AVAILABLE),
-                    "Uploaded file": record.get("uploaded_file", NOT_AVAILABLE),
+                    "Source name": record.get("uploaded_file", NOT_AVAILABLE),
                     "Source variable": source_variable,
                     "Question Text": question_label,
                     "Norm / benchmark": norm,
+                    "Filter": norm_rule_is_filter(rule),
                     "Question Type": normalize_question_type(rule.get("Question Type")),
                     "Box scores": normalize_box_score_list(rule.get("Box scores")),
                     "_source_key": normalize_alias_key(source_variable),
@@ -2558,6 +2773,10 @@ def build_norm_audit_frame(
             question,
             (prior_rule or {}).get("Question Type", detected_question_type),
         )
+        is_filter = bool(
+            (prior_rule or {}).get("Filter", False)
+            or is_default_filter_variable(question, question_label)
+        )
         if is_metadata_variable:
             selected_box_scores = []
         elif question in saved_box_scores:
@@ -2577,6 +2796,7 @@ def build_norm_audit_frame(
                 "NA": is_na,
                 "Variable Name": question,
                 "Question Text": question_label,
+                "Filter": is_filter,
                 "Question Type": question_type,
                 "Suggested norm/benchmark": suggested_norm,
                 "Norm / benchmark": selected_existing_norm,
@@ -2646,6 +2866,20 @@ def normalize_question_type_audit_editor(editor_df: pd.DataFrame) -> dict[str, s
         if not variable:
             continue
         settings[variable] = normalize_question_type(row.get("Question Type"))
+
+    return settings
+
+
+def normalize_filter_audit_editor(editor_df: pd.DataFrame) -> dict[str, bool]:
+    settings: dict[str, bool] = {}
+    if editor_df.empty:
+        return settings
+
+    for row in editor_df.to_dict(orient="records"):
+        variable = normalize_answer(row.get("Variable Name"))
+        if not variable:
+            continue
+        settings[variable] = bool(row.get("Filter"))
 
     return settings
 
@@ -2752,11 +2986,45 @@ def merge_response_choice_settings(
     updates = normalize_response_choice_settings(update_settings)
 
     for norm, setting in updates.items():
-        norm_setting = merged.setdefault(norm, {"mappings": {}, "order": []})
+        norm_setting = merged.setdefault(
+            norm,
+            {"mappings": {}, "order": [], "ignored": [], "nets": {}, "include_individuals": []},
+        )
         norm_setting["mappings"] = {
             **norm_setting.get("mappings", {}),
             **setting.get("mappings", {}),
         }
+        ignored = [
+            choice
+            for choice in norm_setting.get("ignored", [])
+            if normalize_answer(choice)
+        ]
+        for choice in setting.get("ignored", []):
+            if choice not in ignored:
+                ignored.append(choice)
+        norm_setting["ignored"] = ignored
+
+        include_individuals = [
+            choice
+            for choice in norm_setting.get("include_individuals", [])
+            if normalize_answer(choice)
+        ]
+        for choice in setting.get("include_individuals", []):
+            if choice not in include_individuals:
+                include_individuals.append(choice)
+        norm_setting["include_individuals"] = include_individuals
+
+        nets: dict[str, list[str]] = {
+            net_label: list(choices)
+            for net_label, choices in norm_setting.get("nets", {}).items()
+        }
+        for net_label, choices in setting.get("nets", {}).items():
+            net_choices = nets.setdefault(net_label, [])
+            for choice in choices:
+                if choice not in net_choices:
+                    net_choices.append(choice)
+        norm_setting["nets"] = nets
+
         order = [
             choice
             for choice in norm_setting.get("order", [])
@@ -2831,7 +3099,109 @@ def response_choice_settings_for_norm(
     norm: str,
 ) -> dict:
     normalized = normalize_response_choice_settings({norm: settings.get(norm, {})})
-    return normalized.get(norm, {"mappings": {}, "order": []})
+    return normalized.get(
+        norm,
+        {"mappings": {}, "order": [], "ignored": [], "nets": {}, "include_individuals": []},
+    )
+
+
+def ignored_response_choice_keys(norm_setting: dict) -> set[str]:
+    return {
+        key
+        for key in (
+            normalize_alias_key(choice)
+            for choice in norm_setting.get("ignored", [])
+        )
+        if key
+    }
+
+
+def response_choice_is_ignored(choice, norm_setting: dict) -> bool:
+    choice_key = normalize_alias_key(choice)
+    return bool(choice_key and choice_key in ignored_response_choice_keys(norm_setting))
+
+
+def split_net_labels(value) -> list[str]:
+    normalized = normalize_answer(value)
+    if not normalized:
+        return []
+    labels: list[str] = []
+    for raw_label in normalized.split(";"):
+        label = normalize_answer(raw_label)
+        if label and label not in labels:
+            labels.append(label)
+    return labels
+
+
+def net_labels_for_choice(choice, norm_setting: dict) -> list[str]:
+    choice_key = normalize_alias_key(choice)
+    if not choice_key:
+        return []
+
+    labels = []
+    for net_label, choices in norm_setting.get("nets", {}).items():
+        if any(normalize_alias_key(net_choice) == choice_key for net_choice in choices):
+            labels.append(net_label)
+    return labels
+
+
+def add_unique_net_choice(nets: dict[str, list[str]], net_label: str, choice: str) -> None:
+    label = normalize_answer(net_label)
+    normalized_choice = normalize_answer(choice)
+    if not label or not normalized_choice:
+        return
+
+    choices = nets.setdefault(label, [])
+    if normalized_choice not in choices:
+        choices.append(normalized_choice)
+
+
+def ordered_unique(values: list[str]) -> list[str]:
+    ordered: list[str] = []
+    for value in values:
+        normalized = normalize_answer(value)
+        if normalized and normalized not in ordered:
+            ordered.append(normalized)
+    return ordered
+
+
+def net_member_choice_keys(response_nets: dict[str, list[str]]) -> set[str]:
+    return {
+        key
+        for choices in response_nets.values()
+        for key in [normalize_alias_key(choice) for choice in choices]
+        if key
+    }
+
+
+def include_individual_choice_keys(include_individuals: list[str] | None) -> set[str]:
+    return {
+        key
+        for key in (
+            normalize_alias_key(choice)
+            for choice in (include_individuals or [])
+        )
+        if key
+    }
+
+
+def visible_response_options(
+    options: list[str],
+    response_nets: dict[str, list[str]] | None = None,
+    include_individuals: list[str] | None = None,
+) -> list[str]:
+    response_nets = response_nets or {}
+    net_member_keys = net_member_choice_keys(response_nets)
+    include_keys = include_individual_choice_keys(include_individuals)
+    if not net_member_keys:
+        return options
+
+    return [
+        option
+        for option in options
+        if normalize_alias_key(option) not in net_member_keys
+        or normalize_alias_key(option) in include_keys
+    ]
 
 
 def database_response_options_by_norm(
@@ -2843,8 +3213,15 @@ def database_response_options_by_norm(
     for norm, setting in normalize_response_choice_settings(saved_response_choice_settings).items():
         options = options_by_norm.setdefault(norm, [])
         for choice in setting.get("order", []):
+            if response_choice_is_ignored(choice, setting):
+                continue
             add_unique_response_choice(options, choice)
-        for target_choice in setting.get("mappings", {}).values():
+        for source_choice, target_choice in setting.get("mappings", {}).items():
+            if (
+                response_choice_is_ignored(source_choice, setting)
+                or response_choice_is_ignored(target_choice, setting)
+            ):
+                continue
             add_unique_response_choice(options, target_choice)
 
     for record in saved_records:
@@ -2897,6 +3274,8 @@ def database_response_options_by_norm(
             )
             options = options_by_norm.setdefault(norm, [])
             for choice in labels:
+                if response_choice_is_ignored(choice, norm_setting):
+                    continue
                 add_unique_response_choice(options, choice)
 
     return options_by_norm
@@ -2922,10 +3301,19 @@ def mapped_response_choice(
 def response_choices_after_mapping(
     source_choices: list[str],
     norm_setting: dict,
+    include_ignored: bool = False,
 ) -> list[str]:
     choices: list[str] = []
     for source_choice in source_choices:
         mapped_choice = mapped_response_choice(source_choice, norm_setting)
+        if (
+            not include_ignored
+            and (
+                response_choice_is_ignored(source_choice, norm_setting)
+                or response_choice_is_ignored(mapped_choice, norm_setting)
+            )
+        ):
+            continue
         if mapped_choice and mapped_choice not in choices:
             choices.append(mapped_choice)
 
@@ -2962,9 +3350,10 @@ def render_response_choice_review(
 
     st.subheader("Response choice review")
     st.caption(
-        "When an uploaded variable maps to an existing norm, flag response choices "
+        "When a Snowflake variable maps to an existing norm, flag response choices "
         "that are not already in that norm. Add truly new choices or map them into "
-        "an existing database choice. Scale questions can also be manually ordered."
+        "an existing database choice. Response choices can also be bucketed, "
+        "ordered, or ignored when they should not be analyzed."
     )
 
     for question in norm_questions:
@@ -2992,16 +3381,26 @@ def render_response_choice_review(
         db_options = database_options.get(norm, [])
         db_option_keys = {normalize_alias_key(choice) for choice in db_options}
         mappings = dict(norm_setting.get("mappings", {}))
+        ignored = list(norm_setting.get("ignored", []))
+        nets = {
+            net_label: list(choices)
+            for net_label, choices in norm_setting.get("nets", {}).items()
+        }
+        include_individuals = list(norm_setting.get("include_individuals", []))
         unmatched_choices = []
         for source_choice in source_choices:
             mapped_choice = mapped_response_choice(
                 source_choice,
-                {"mappings": mappings, "order": norm_setting.get("order", [])},
+                {
+                    "mappings": mappings,
+                    "order": norm_setting.get("order", []),
+                    "ignored": ignored,
+                },
             )
             has_saved_treatment = any(
                 normalize_alias_key(saved_source) == normalize_alias_key(source_choice)
                 for saved_source in mappings
-            )
+            ) or response_choice_is_ignored(source_choice, {"ignored": ignored})
             if (
                 db_options
                 and normalize_alias_key(mapped_choice) not in db_option_keys
@@ -3012,52 +3411,169 @@ def render_response_choice_review(
         should_review_order = (
             question_type == "Scale / Likert"
             or bool(norm_setting.get("order"))
+            or bool(ignored)
+            or bool(nets)
             or is_scale_answer_set(
                 source_choices,
                 display_question_label(question, question_labels),
             )
+            or any(is_response_choice_ignore_candidate(choice) for choice in source_choices)
             or (bool(unmatched_choices) and len(source_choices) <= 12)
         )
-        if not unmatched_choices and not should_review_order:
+        should_review_choices = question_type in {
+            "Single-Select",
+            "Multi-Select",
+            "Scale / Likert",
+        } and len(source_choices) <= 50
+        if not unmatched_choices and not should_review_order and not should_review_choices:
             continue
 
-        review_rows += len(unmatched_choices)
+        review_rows += max(len(unmatched_choices), len(source_choices))
         expander_label = (
             f"{question} -> {norm}"
             + (f" ({len(unmatched_choices)} unmatched)" if unmatched_choices else "")
         )
         with st.expander(expander_label, expanded=bool(unmatched_choices)):
-            if unmatched_choices:
-                for source_choice in unmatched_choices:
-                    source_key = hashlib.sha1(
-                        f"{audit_signature}|{question}|{norm}|{source_choice}".encode("utf-8")
-                    ).hexdigest()[:12]
-                    treatment = st.selectbox(
-                        f"`{source_choice}` treatment",
-                        ["Add as new choice", "Map to existing choice"],
-                        key=f"response_choice_treatment_{source_key}",
-                    )
-                    if treatment == "Map to existing choice" and db_options:
-                        suggested_choice = closest_response_choice(source_choice, db_options)
-                        default_index = (
-                            db_options.index(suggested_choice)
-                            if suggested_choice in db_options
-                            else 0
-                        )
-                        target_choice = st.selectbox(
-                            f"Map `{source_choice}` to",
-                            db_options,
-                            index=default_index,
-                            key=f"response_choice_target_{source_key}",
-                        )
-                    else:
-                        target_choice = source_choice
-                    mappings[source_choice] = target_choice
+            choice_rows = []
+            for source_choice in source_choices:
+                mapped_choice = mapped_response_choice(
+                    source_choice,
+                    {
+                        "mappings": mappings,
+                        "order": norm_setting.get("order", []),
+                        "ignored": ignored,
+                    },
+                )
+                source_net_labels = ordered_unique(
+                    net_labels_for_choice(source_choice, {"nets": nets})
+                    + net_labels_for_choice(mapped_choice, {"nets": nets})
+                )
+                is_ignored_choice = (
+                    response_choice_is_ignored(source_choice, {"ignored": ignored})
+                    or response_choice_is_ignored(mapped_choice, {"ignored": ignored})
+                )
+                is_individually_included = (
+                    normalize_alias_key(source_choice) in include_individual_choice_keys(include_individuals)
+                    or normalize_alias_key(mapped_choice) in include_individual_choice_keys(include_individuals)
+                )
+                choice_rows.append(
+                    {
+                        "Response choice": source_choice,
+                        "Mapped choice": mapped_choice or source_choice,
+                        "NET / bucket": "; ".join(source_net_labels),
+                        "Analysis": (
+                            "Ignore"
+                            if is_ignored_choice
+                            else "Include"
+                            if not source_net_labels or is_individually_included
+                            else "NET only"
+                        ),
+                    }
+                )
 
-            mapped_choices = response_choices_after_mapping(
-                source_choices,
-                {"mappings": mappings, "order": norm_setting.get("order", [])},
+            edited_choices = st.data_editor(
+                pd.DataFrame(choice_rows),
+                key=f"response_choice_buckets_{audit_signature}_{setting_key(question)}_{setting_key(norm)}",
+                use_container_width=True,
+                hide_index=True,
+                num_rows="fixed",
+                column_config={
+                    "Response choice": st.column_config.TextColumn(
+                        "Response choice",
+                        disabled=True,
+                        width=320,
+                    ),
+                    "Mapped choice": st.column_config.TextColumn(
+                        "Mapped choice",
+                        width=260,
+                    ),
+                    "NET / bucket": st.column_config.TextColumn(
+                        "NET / bucket",
+                        help="Use semicolons to put a response into multiple NET rows.",
+                        width=320,
+                    ),
+                    "Analysis": st.column_config.SelectboxColumn(
+                        "Analysis",
+                        options=["NET only", "Include", "Ignore"],
+                        required=True,
+                        width=120,
+                    ),
+                },
             )
+            edited_choice_records = edited_choices.to_dict(orient="records")
+            source_choice_keys = {
+                normalize_alias_key(choice)
+                for choice in source_choices
+                if normalize_alias_key(choice)
+            }
+            mappings = {
+                saved_source: saved_target
+                for saved_source, saved_target in mappings.items()
+                if normalize_alias_key(saved_source) not in source_choice_keys
+            }
+            ignored = [
+                choice
+                for choice in ignored
+                if normalize_alias_key(choice) not in source_choice_keys
+            ]
+            mapped_choice_keys = {
+                normalize_alias_key(
+                    mapped_response_choice(
+                        choice,
+                        {
+                            "mappings": norm_setting.get("mappings", {}),
+                            "order": norm_setting.get("order", []),
+                            "ignored": norm_setting.get("ignored", []),
+                        },
+                    )
+                )
+                for choice in source_choices
+                if normalize_alias_key(choice)
+            }
+            visible_choice_keys = source_choice_keys | {
+                key for key in mapped_choice_keys if key
+            }
+            nets = {
+                net_label: [
+                    choice
+                    for choice in choices
+                    if normalize_alias_key(choice) not in visible_choice_keys
+                ]
+                for net_label, choices in nets.items()
+            }
+            nets = {
+                net_label: choices
+                for net_label, choices in nets.items()
+                if choices
+            }
+            include_individuals = [
+                choice
+                for choice in include_individuals
+                if normalize_alias_key(choice) not in visible_choice_keys
+            ]
+            mapped_choices = []
+            for row in edited_choice_records:
+                source_choice = normalize_answer(row.get("Response choice"))
+                if not source_choice:
+                    continue
+
+                mapped_choice = normalize_answer(row.get("Mapped choice")) or source_choice
+                if normalize_answer(row.get("Analysis")) == "Ignore":
+                    if source_choice not in ignored:
+                        ignored.append(source_choice)
+                    continue
+
+                if mapped_choice not in mapped_choices:
+                    mapped_choices.append(mapped_choice)
+                if normalize_alias_key(mapped_choice) != normalize_alias_key(source_choice):
+                    mappings[source_choice] = mapped_choice
+
+                for net_label in split_net_labels(row.get("NET / bucket")):
+                    add_unique_net_choice(nets, net_label, mapped_choice)
+                    if normalize_answer(row.get("Analysis")) == "Include":
+                        if mapped_choice not in include_individuals:
+                            include_individuals.append(mapped_choice)
+
             for db_choice in db_options:
                 if db_choice in mapped_choices:
                     continue
@@ -3065,16 +3581,27 @@ def render_response_choice_review(
                     mapped_choices.append(db_choice)
 
             order = list(norm_setting.get("order", []))
-            if should_review_order:
+            if should_review_order or should_review_choices:
+                output_choices = visible_response_options(
+                    mapped_choices,
+                    nets,
+                    include_individuals,
+                )
+                output_choices.extend(
+                    net_label for net_label in nets if net_label not in output_choices
+                )
                 order_choices = [
-                    choice for choice in order if choice in mapped_choices
+                    choice for choice in order if choice in output_choices
                 ]
                 order_choices.extend(
-                    choice for choice in mapped_choices if choice not in order_choices
+                    choice for choice in output_choices if choice not in order_choices
                 )
                 order_frame = pd.DataFrame(
                     [
-                        {"Response choice": choice, "Order": index + 1}
+                        {
+                            "Output row": choice,
+                            "Order": index + 1,
+                        }
                         for index, choice in enumerate(order_choices)
                     ]
                 )
@@ -3085,8 +3612,8 @@ def render_response_choice_review(
                     hide_index=True,
                     num_rows="fixed",
                     column_config={
-                        "Response choice": st.column_config.TextColumn(
-                            "Response choice",
+                        "Output row": st.column_config.TextColumn(
+                            "Output row",
                             disabled=True,
                             width=360,
                         ),
@@ -3098,16 +3625,25 @@ def render_response_choice_review(
                         ),
                     },
                 )
-                order = [
-                    row["Response choice"]
-                    for row in sorted(
-                        edited_order.to_dict(orient="records"),
-                        key=lambda row: (
-                            int(row.get("Order") or 999),
-                            normalize_sort_text(row.get("Response choice")),
-                        ),
+                edited_order_records = edited_order.to_dict(orient="records")
+
+                def edited_order_sort_key(row: dict) -> tuple[int, str]:
+                    order_value = pd.to_numeric(
+                        pd.Series([row.get("Order")]),
+                        errors="coerce",
+                    ).iloc[0]
+                    return (
+                        999 if pd.isna(order_value) else int(order_value),
+                        normalize_sort_text(row.get("Output row")),
                     )
-                    if normalize_answer(row.get("Response choice"))
+
+                order = [
+                    row["Output row"]
+                    for row in sorted(
+                        edited_order_records,
+                        key=edited_order_sort_key,
+                    )
+                    if normalize_answer(row.get("Output row"))
                 ]
             elif not order:
                 order = mapped_choices
@@ -3115,6 +3651,9 @@ def render_response_choice_review(
             updated_settings[norm] = {
                 "mappings": mappings,
                 "order": order,
+                "ignored": ignored,
+                "nets": nets,
+                "include_individuals": include_individuals,
             }
 
     if review_rows == 0:
@@ -3150,7 +3689,7 @@ def apply_response_choice_settings_to_upload(
         norm = included_mappings.get(question, question)
         norm_setting = response_choice_settings_for_norm(response_choice_settings, norm)
         mappings = norm_setting.get("mappings", {})
-        if not mappings:
+        if not mappings and not norm_setting.get("ignored", []):
             continue
 
         question_type = normalize_question_type(
@@ -3176,7 +3715,14 @@ def apply_response_choice_settings_to_upload(
                     source_part,
                     updated_response_labels,
                 )
+                if (
+                    response_choice_is_ignored(source_part, norm_setting)
+                    or response_choice_is_ignored(source_label, norm_setting)
+                ):
+                    continue
                 mapped_part = mapped_response_choice(source_label, norm_setting)
+                if response_choice_is_ignored(mapped_part, norm_setting):
+                    continue
                 if mapped_part and mapped_part not in mapped_parts:
                     mapped_parts.append(mapped_part)
 
@@ -4134,7 +4680,10 @@ def norm_chart_rows(table: pd.DataFrame) -> list[dict]:
             }
         )
 
-    return chart_rows
+    # When a box score (e.g. T2B) is present, chart only the box-score row(s).
+    box_prefixes = tuple(BOX_SCORE_LABELS.values())
+    box_only = [row for row in chart_rows if str(row["label"]).startswith(box_prefixes)]
+    return box_only or chart_rows
 
 
 def norm_chart_display_rows(table: pd.DataFrame) -> list[dict]:
@@ -4159,6 +4708,8 @@ def calculate_norm_table(
     box_scores: list[str] | None = None,
     question_type: str | None = None,
     response_order: list[str] | None = None,
+    response_nets: dict[str, list[str]] | None = None,
+    include_individuals: list[str] | None = None,
 ) -> pd.DataFrame:
     response_labels = response_labels or {}
     question_labels = question_labels or {}
@@ -4212,6 +4763,12 @@ def calculate_norm_table(
     if not options:
         options = option_order(control_counts, test_counts)
 
+    response_nets = response_nets or {}
+    visible_options = visible_response_options(
+        options,
+        response_nets,
+        include_individuals,
+    )
     rows = [
         {
             "Response option": f"Base size ({denominator_setting})",
@@ -4222,32 +4779,47 @@ def calculate_norm_table(
         }
     ]
 
-    if not options:
+    if not options and not response_nets:
         return pd.DataFrame(rows)
 
-    base_box_options = box_score_base_options(question, options, response_labels)
-    if not box_scores:
-        for option in options:
-            response_option = display_response_label(question, option, response_labels)
-            control_count = control_counts.get(option, 0)
-            test_count = test_counts.get(option, 0)
-            control_rate = safe_rate(control_count, control_n)
-            test_rate = safe_rate(test_count, test_n)
-            significance = (
-                NOT_TESTED
-                if required_labels_missing
-                else two_proportion_z_test(control_count, control_n, test_count, test_n)
-            )
+    output_rows: dict[str, dict] = {}
+    option_labels: list[str] = []
+    box_labels: list[str] = []
+    net_labels: list[str] = []
 
-            rows.append(
-                {
-                    "Response option": response_option,
-                    "Control": format_percent(control_rate),
-                    "Test": format_percent(test_rate),
-                    "Lift": format_lift(control_rate, test_rate),
-                    "Significance result": significance,
-                }
-            )
+    def add_output_row(label: str, row: dict, bucket: list[str]) -> None:
+        normalized_label = normalize_answer(label)
+        if not normalized_label or normalized_label in output_rows:
+            return
+        output_rows[normalized_label] = row
+        bucket.append(normalized_label)
+
+    base_box_options = box_score_base_options(question, visible_options, response_labels)
+    # Always list the individual options; box-score rows (if any) are anchored
+    # at the top during final assembly below.
+    for option in visible_options:
+        response_option = display_response_label(question, option, response_labels)
+        control_count = control_counts.get(option, 0)
+        test_count = test_counts.get(option, 0)
+        control_rate = safe_rate(control_count, control_n)
+        test_rate = safe_rate(test_count, test_n)
+        significance = (
+            NOT_TESTED
+            if required_labels_missing
+            else two_proportion_z_test(control_count, control_n, test_count, test_n)
+        )
+
+        add_output_row(
+            response_option,
+            {
+                "Response option": response_option,
+                "Control": format_percent(control_rate),
+                "Test": format_percent(test_rate),
+                "Lift": format_lift(control_rate, test_rate),
+                "Significance result": significance,
+            },
+            option_labels,
+        )
 
     for box_score in box_scores:
         selected_options = selected_box_score_options(box_score, base_box_options)
@@ -4273,16 +4845,65 @@ def calculate_norm_table(
             test_rate = None
             significance = NOT_TESTED
 
-        rows.append(
+        add_output_row(
+            response_option,
             {
                 "Response option": response_option,
                 "Control": format_percent(control_rate),
                 "Test": format_percent(test_rate),
                 "Lift": format_lift(control_rate, test_rate),
                 "Significance result": significance,
-            }
+            },
+            box_labels,
         )
 
+    for net_label, selected_options in response_nets.items():
+        selected_options = [
+            option
+            for option in selected_options
+            if normalize_answer(option)
+        ]
+        if not selected_options:
+            continue
+
+        control_count = box_score_count(control_df, question, selected_options, delimiter)
+        test_count = box_score_count(test_df, question, selected_options, delimiter)
+        control_rate = safe_rate(control_count, control_n)
+        test_rate = safe_rate(test_count, test_n)
+        significance = (
+            NOT_TESTED
+            if required_labels_missing
+            else two_proportion_z_test(control_count, control_n, test_count, test_n)
+        )
+        add_output_row(
+            net_label,
+            {
+                "Response option": net_label,
+                "Control": format_percent(control_rate),
+                "Test": format_percent(test_rate),
+                "Lift": format_lift(control_rate, test_rate),
+                "Significance result": significance,
+            },
+            net_labels,
+        )
+
+    ordered_options: list[str] = []
+    order_lookup = [
+        normalize_answer(choice)
+        for choice in (response_order or [])
+        if normalize_answer(choice)
+    ]
+    for choice in order_lookup:
+        for label in option_labels:
+            if normalize_alias_key(label) == normalize_alias_key(choice) and label not in ordered_options:
+                ordered_options.append(label)
+    ordered_options.extend(
+        label for label in option_labels if label not in ordered_options
+    )
+    # Box-score rows (e.g. T2B) anchored at the top, then the full ordered scale,
+    # then any nets.
+    final_labels = box_labels + ordered_options + net_labels
+    rows.extend(output_rows[label] for label in final_labels)
     return pd.DataFrame(rows)
 
 
@@ -4300,6 +4921,8 @@ def calculate_norm_count_summary(
     box_scores: list[str] | None = None,
     question_type: str | None = None,
     response_order: list[str] | None = None,
+    response_nets: dict[str, list[str]] | None = None,
+    include_individuals: list[str] | None = None,
 ) -> dict:
     response_labels = response_labels or {}
     question_labels = question_labels or {}
@@ -4353,13 +4976,30 @@ def calculate_norm_count_summary(
     if not options:
         options = option_order(control_counts, test_counts)
 
-    rows = []
-    base_box_options = box_score_base_options(question, options, response_labels)
+    response_nets = response_nets or {}
+    visible_options = visible_response_options(
+        options,
+        response_nets,
+        include_individuals,
+    )
+    rows_by_label: dict[str, dict] = {}
+    row_order: list[str] = []
+
+    def add_count_row(label: str, row: dict) -> None:
+        normalized_label = normalize_answer(label)
+        if not normalized_label or normalized_label in rows_by_label:
+            return
+        rows_by_label[normalized_label] = row
+        row_order.append(normalized_label)
+
+    base_box_options = box_score_base_options(question, visible_options, response_labels)
     if not box_scores:
-        for option in options:
-            rows.append(
+        for option in visible_options:
+            response_option = display_response_label(question, option, response_labels)
+            add_count_row(
+                response_option,
                 {
-                    "Response option": display_response_label(question, option, response_labels),
+                    "Response option": response_option,
                     "Control count": control_counts.get(option, 0),
                     "Test count": test_counts.get(option, 0),
                 }
@@ -4367,14 +5007,16 @@ def calculate_norm_count_summary(
     else:
         for box_score in box_scores:
             selected_options = selected_box_score_options(box_score, base_box_options)
-            rows.append(
+            response_option = box_score_response_label(
+                question,
+                box_score,
+                selected_options,
+                response_labels,
+            )
+            add_count_row(
+                response_option,
                 {
-                    "Response option": box_score_response_label(
-                        question,
-                        box_score,
-                        selected_options,
-                        response_labels,
-                    ),
+                    "Response option": response_option,
                     "Control count": (
                         box_score_count(control_df, question, selected_options, delimiter)
                         if selected_options
@@ -4387,6 +5029,49 @@ def calculate_norm_count_summary(
                     ),
                 }
             )
+
+    for net_label, selected_options in response_nets.items():
+        selected_options = [
+            option
+            for option in selected_options
+            if normalize_answer(option)
+        ]
+        if not selected_options:
+            continue
+
+        add_count_row(
+            net_label,
+            {
+                "Response option": net_label,
+                "Control count": box_score_count(
+                    control_df,
+                    question,
+                    selected_options,
+                    delimiter,
+                ),
+                "Test count": box_score_count(
+                    test_df,
+                    question,
+                    selected_options,
+                    delimiter,
+                ),
+            },
+        )
+
+    ordered_row_labels = []
+    order_lookup = [
+        normalize_answer(choice)
+        for choice in (response_order or [])
+        if normalize_answer(choice)
+    ]
+    for choice in order_lookup:
+        for label in row_order:
+            if normalize_alias_key(label) == normalize_alias_key(choice):
+                ordered_row_labels.append(label)
+    ordered_row_labels.extend(
+        label for label in row_order if label not in ordered_row_labels
+    )
+    rows = [rows_by_label[label] for label in ordered_row_labels]
 
     return {
         "Control denominator": control_n,
@@ -4499,13 +5184,29 @@ def build_combined_saved_norm_tables(
             for source_variable in [normalize_answer(rule.get("Source variable"))]
             if source_variable
         }
+        filter_specs = saved_filter_specs(source_data, question_labels, rules)
+        filter_questions = [
+            spec["column"]
+            for spec in filter_specs
+            if spec["column"] not in record_norm_questions
+        ]
+        filter_mappings = {
+            spec["column"]: spec["norm_key"]
+            for spec in filter_specs
+            if spec["column"] not in record_mappings
+        }
+        filter_question_types = {
+            normalize_answer(rule.get("Source variable")): normalize_question_type(rule.get("Question Type"))
+            for rule in rules.get("norm_rules", [])
+            if normalize_answer(rule.get("Source variable"))
+        }
         source_data, response_labels = apply_response_choice_settings_to_upload(
             source_data,
-            record_norm_questions,
-            record_mappings,
+            ordered_unique(record_norm_questions + filter_questions),
+            {**filter_mappings, **record_mappings},
             response_labels,
             question_labels,
-            record_question_types,
+            {**filter_question_types, **record_question_types},
             rules.get("split_multi_select", False),
             rules.get("delimiter", ";"),
             response_choice_settings,
@@ -4514,6 +5215,9 @@ def build_combined_saved_norm_tables(
             source_data,
             question_labels,
             selected_filters,
+            rules,
+            response_choice_settings,
+            rules.get("delimiter", ";"),
         )
         if source_data.empty:
             continue
@@ -4550,6 +5254,8 @@ def build_combined_saved_norm_tables(
                 normalize_box_score_list(rule.get("Box scores")),
                 rule.get("Question Type"),
                 norm_response_settings.get("order", []),
+                norm_response_settings.get("nets", {}),
+                norm_response_settings.get("include_individuals", []),
             )
 
             metric_counts = combined_counts.setdefault(
@@ -4603,21 +5309,163 @@ def saved_filter_column_for_label(
     return None
 
 
+def filter_label_for_variable(
+    source_variable: str,
+    question_labels: dict[str, str],
+) -> str:
+    return (
+        normalize_answer(question_labels.get(source_variable))
+        or normalize_answer(source_variable)
+        or source_variable
+    )
+
+
+def filter_norm_key_for_rule(rule: dict) -> str:
+    source_variable = normalize_answer(rule.get("Source variable")) or ""
+    mapped_norm = normalize_answer(rule.get("Norm / benchmark")) or source_variable
+    if norm_rule_is_included(rule) and mapped_norm != NA_NORM_OPTION:
+        return mapped_norm
+    return source_variable
+
+
+def saved_filter_specs(
+    df: pd.DataFrame,
+    question_labels: dict[str, str],
+    rules: dict | None = None,
+) -> list[dict]:
+    specs: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_spec(label: str, column: str, norm_key: str | None = None) -> None:
+        normalized_label = normalize_answer(label)
+        normalized_column = normalize_answer(column)
+        if not normalized_label or not normalized_column or normalized_column not in df.columns:
+            return
+        key = (normalized_label, normalized_column)
+        if key in seen:
+            for spec in specs:
+                if spec["label"] == normalized_label and spec["column"] == normalized_column:
+                    spec["norm_key"] = normalize_answer(norm_key) or spec["norm_key"]
+            return
+        seen.add(key)
+        specs.append(
+            {
+                "label": normalized_label,
+                "column": normalized_column,
+                "norm_key": normalize_answer(norm_key) or normalized_column,
+            }
+        )
+
+    for label, aliases in NORM_FILTER_FIELDS:
+        column = saved_filter_column_for_label(df, question_labels, label)
+        if column is not None:
+            add_spec(label, column, column)
+
+    for rule in (rules or {}).get("norm_rules", []):
+        if not norm_rule_is_filter(rule):
+            continue
+        source_variable = normalize_answer(rule.get("Source variable"))
+        if not source_variable or source_variable not in df.columns:
+            continue
+        add_spec(
+            filter_label_for_variable(source_variable, question_labels),
+            source_variable,
+            filter_norm_key_for_rule(rule),
+        )
+
+    return specs
+
+
+def filter_options_for_column(
+    series: pd.Series,
+    norm_setting: dict,
+) -> list[str]:
+    raw_options = filter_option_values(series)
+    options = visible_response_options(
+        raw_options,
+        norm_setting.get("nets", {}),
+        norm_setting.get("include_individuals", []),
+    )
+    for net_label in norm_setting.get("nets", {}):
+        add_unique_response_choice(options, net_label)
+
+    ordered_options: list[str] = []
+    for choice in norm_setting.get("order", []):
+        for option in options:
+            if (
+                normalize_alias_key(option) == normalize_alias_key(choice)
+                and option not in ordered_options
+            ):
+                ordered_options.append(option)
+    ordered_options.extend(option for option in options if option not in ordered_options)
+    return ordered_options
+
+
+def filter_value_matches_selection(
+    value,
+    selected_values: list[str],
+    norm_setting: dict,
+    delimiter: str,
+) -> bool:
+    selected = [
+        normalize_answer(selected_value)
+        for selected_value in selected_values
+        if normalize_answer(selected_value)
+    ]
+    if not selected:
+        return True
+
+    for selected_value in selected:
+        net_choices = norm_setting.get("nets", {}).get(selected_value)
+        if net_choices:
+            if any(value_matches_response_option(value, choice, delimiter) for choice in net_choices):
+                return True
+            continue
+        if value_matches_response_option(value, selected_value, delimiter):
+            return True
+    return False
+
+
 def apply_saved_norm_filters(
     df: pd.DataFrame,
     question_labels: dict[str, str],
     selected_filters: dict[str, list[str]],
+    rules: dict | None = None,
+    response_choice_settings: dict[str, dict] | None = None,
+    delimiter: str = ";",
 ) -> pd.DataFrame:
     filtered_df = df
     for label, selected_values in selected_filters.items():
         if not selected_values:
             continue
 
-        column = saved_filter_column_for_label(filtered_df, question_labels, label)
-        if column is None:
+        matching_specs = [
+            spec
+            for spec in saved_filter_specs(filtered_df, question_labels, rules)
+            if spec["label"] == label
+        ]
+        if not matching_specs:
             return filtered_df.iloc[0:0]
 
-        filtered_df = apply_norm_filters(filtered_df, {column: selected_values})
+        matching_masks = []
+        for spec in matching_specs:
+            column = spec["column"]
+            norm_setting = response_choice_settings_for_norm(
+                response_choice_settings or {},
+                spec["norm_key"],
+            )
+            matching_masks.append(
+                filtered_df[column].map(
+                    lambda value, selected=selected_values, setting=norm_setting: (
+                        filter_value_matches_selection(value, selected, setting, delimiter)
+                    )
+                )
+            )
+
+        combined_mask = matching_masks[0]
+        for mask in matching_masks[1:]:
+            combined_mask = combined_mask | mask
+        filtered_df = filtered_df[combined_mask]
         if filtered_df.empty:
             return filtered_df
 
@@ -4627,14 +5475,8 @@ def apply_saved_norm_filters(
 def saved_norm_filter_options(
     saved_records: list[dict],
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    options_by_label: dict[str, set[str]] = {
-        label: set()
-        for label, _aliases in NORM_FILTER_FIELDS
-    }
-    columns_by_label: dict[str, set[str]] = {
-        label: set()
-        for label, _aliases in NORM_FILTER_FIELDS
-    }
+    options_by_label: dict[str, set[str]] = {}
+    columns_by_label: dict[str, set[str]] = {}
 
     for record in saved_records:
         dataset_id = normalize_answer(record.get("dataset_id"))
@@ -4656,13 +5498,42 @@ def saved_norm_filter_options(
             continue
 
         question_labels = rules.get("question_labels", {})
-        for label, _aliases in NORM_FILTER_FIELDS:
-            column = saved_filter_column_for_label(source_data, question_labels, label)
-            if column is None:
-                continue
-
-            columns_by_label[label].add(column)
-            options_by_label[label].update(filter_option_values(source_data[column]))
+        response_choice_settings = rules.get("response_choice_settings", {})
+        filter_questions = [
+            spec["column"]
+            for spec in saved_filter_specs(source_data, question_labels, rules)
+        ]
+        filter_mappings = {
+            spec["column"]: spec["norm_key"]
+            for spec in saved_filter_specs(source_data, question_labels, rules)
+        }
+        filter_question_types = {
+            normalize_answer(rule.get("Source variable")): normalize_question_type(rule.get("Question Type"))
+            for rule in rules.get("norm_rules", [])
+            if normalize_answer(rule.get("Source variable"))
+        }
+        source_data, _response_labels = apply_response_choice_settings_to_upload(
+            source_data,
+            filter_questions,
+            filter_mappings,
+            rules.get("response_labels", {}),
+            question_labels,
+            filter_question_types,
+            rules.get("split_multi_select", False),
+            rules.get("delimiter", ";"),
+            response_choice_settings,
+        )
+        for spec in saved_filter_specs(source_data, question_labels, rules):
+            label = spec["label"]
+            column = spec["column"]
+            norm_setting = response_choice_settings_for_norm(
+                response_choice_settings,
+                spec["norm_key"],
+            )
+            options_by_label.setdefault(label, set()).update(
+                filter_options_for_column(source_data[column], norm_setting)
+            )
+            columns_by_label.setdefault(label, set()).add(column)
 
     return (
         {
@@ -4706,10 +5577,37 @@ def saved_norm_filter_totals(
         except Exception:
             continue
 
+        response_choice_settings = rules.get("response_choice_settings", {})
+        question_labels = rules.get("question_labels", {})
+        filter_specs = saved_filter_specs(source_data, question_labels, rules)
+        filter_questions = [spec["column"] for spec in filter_specs]
+        filter_mappings = {
+            spec["column"]: spec["norm_key"]
+            for spec in filter_specs
+        }
+        filter_question_types = {
+            normalize_answer(rule.get("Source variable")): normalize_question_type(rule.get("Question Type"))
+            for rule in rules.get("norm_rules", [])
+            if normalize_answer(rule.get("Source variable"))
+        }
+        source_data, _response_labels = apply_response_choice_settings_to_upload(
+            source_data,
+            filter_questions,
+            filter_mappings,
+            rules.get("response_labels", {}),
+            question_labels,
+            filter_question_types,
+            rules.get("split_multi_select", False),
+            rules.get("delimiter", ";"),
+            response_choice_settings,
+        )
         filtered_data = apply_saved_norm_filters(
             source_data,
-            rules.get("question_labels", {}),
+            question_labels,
             selected_filters,
+            rules,
+            response_choice_settings,
+            rules.get("delimiter", ";"),
         )
         if filtered_data.empty:
             continue
@@ -4770,7 +5668,10 @@ def build_norm_tables(
     for question in norm_questions:
         mapped_norm = included_mappings.get(question, question)
         denominator_setting = denominator_settings.get(question, DEFAULT_DENOMINATOR)
-        norm_response_settings = response_choice_settings.get(mapped_norm, {})
+        norm_response_settings = response_choice_settings_for_norm(
+            response_choice_settings,
+            mapped_norm,
+        )
         tables[f"{mapped_norm}__{question}"] = calculate_norm_table(
             df,
             question,
@@ -4791,6 +5692,8 @@ def build_norm_tables(
                 saved_question_type_settings.get(question),
             ),
             norm_response_settings.get("order", []),
+            norm_response_settings.get("nets", {}),
+            norm_response_settings.get("include_individuals", []),
         )
 
     return tables
@@ -4915,6 +5818,128 @@ def active_uploaded_workbook_from_session() -> tuple[str, bytes] | None:
     return workbook_name, workbook_bytes
 
 
+def clear_active_snowflake_session() -> None:
+    for key in [
+        ACTIVE_SNOWFLAKE_DATA_SESSION_KEY,
+        ACTIVE_SNOWFLAKE_SOURCE_NAME_SESSION_KEY,
+        ACTIVE_SNOWFLAKE_SURVEY_KEY_SESSION_KEY,
+        ACTIVE_SNOWFLAKE_QUESTION_LABELS_SESSION_KEY,
+        ACTIVE_SNOWFLAKE_REMOVED_COLUMNS_SESSION_KEY,
+        ACTIVE_SNOWFLAKE_LOADED_AT_SESSION_KEY,
+    ]:
+        st.session_state.pop(key, None)
+
+
+def active_snowflake_project_from_session() -> dict | None:
+    data = st.session_state.get(ACTIVE_SNOWFLAKE_DATA_SESSION_KEY)
+    source_name = normalize_answer(
+        st.session_state.get(ACTIVE_SNOWFLAKE_SOURCE_NAME_SESSION_KEY)
+    )
+    survey_key = normalize_answer(
+        st.session_state.get(ACTIVE_SNOWFLAKE_SURVEY_KEY_SESSION_KEY)
+    )
+    question_labels = st.session_state.get(
+        ACTIVE_SNOWFLAKE_QUESTION_LABELS_SESSION_KEY,
+        {},
+    )
+    if not isinstance(data, pd.DataFrame) or data.empty or not source_name or not survey_key:
+        return None
+    return {
+        "data": data.copy(),
+        "source_name": source_name,
+        "survey_key": survey_key,
+        "question_labels": dict(question_labels),
+        "removed_columns": list(
+            st.session_state.get(ACTIVE_SNOWFLAKE_REMOVED_COLUMNS_SESSION_KEY, [])
+        ),
+        "loaded_at": normalize_answer(
+            st.session_state.get(ACTIVE_SNOWFLAKE_LOADED_AT_SESSION_KEY)
+        ) or NOT_AVAILABLE,
+    }
+
+
+def render_snowflake_project_loader() -> dict | None:
+    session = get_snowflake_session()
+    if session is None:
+        st.error(
+            "Could not connect to Snowflake. Set SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, "
+            "and SNOWFLAKE_PASSWORD, or use SNOWFLAKE_PRIVATE_KEY / "
+            "SNOWFLAKE_PRIVATE_KEY_PATH."
+        )
+        return active_snowflake_project_from_session()
+
+    try:
+        survey_options = build_survey_options(load_available_surveys(session))
+    except Exception as exc:
+        st.error(f"Could not load Snowflake projects: {exc}")
+        return active_snowflake_project_from_session()
+
+    if not survey_options:
+        st.info("No Snowflake projects were found in RPT_QUALTRICS__SURVEY_RESPONSE.")
+        return active_snowflake_project_from_session()
+
+    option_labels = list(survey_options.keys())
+    active_project = active_snowflake_project_from_session()
+    active_label = next(
+        (
+            label
+            for label, key in survey_options.items()
+            if active_project and key == active_project.get("survey_key")
+        ),
+        option_labels[0],
+    )
+    selected_label = st.selectbox(
+        "Snowflake project",
+        option_labels,
+        index=option_labels.index(active_label) if active_label in option_labels else 0,
+        key="snowflake_project_select",
+        help="Projects are read from SNOWFLAKE_EDW.EDW.RPT_QUALTRICS__SURVEY_RESPONSE.",
+    )
+    selected_key = survey_options.get(selected_label, "")
+
+    load_col, status_col = st.columns([1, 3])
+    if load_col.button(
+        "Load project from Snowflake",
+        type="primary",
+        use_container_width=True,
+        disabled=not bool(selected_key),
+    ):
+        try:
+            with st.spinner("Loading project from Snowflake..."):
+                raw_df = run_survey_query(session, selected_key)
+                result = ingest_snowflake_dataframe(raw_df, selected_label)
+        except Exception as exc:
+            st.error(f"Snowflake load failed: {exc}")
+            return active_snowflake_project_from_session()
+
+        st.session_state[ACTIVE_SNOWFLAKE_DATA_SESSION_KEY] = result.cleaned_df
+        st.session_state[ACTIVE_SNOWFLAKE_SOURCE_NAME_SESSION_KEY] = selected_label
+        st.session_state[ACTIVE_SNOWFLAKE_SURVEY_KEY_SESSION_KEY] = selected_key
+        st.session_state[ACTIVE_SNOWFLAKE_QUESTION_LABELS_SESSION_KEY] = (
+            result.question_labels
+        )
+        st.session_state[ACTIVE_SNOWFLAKE_REMOVED_COLUMNS_SESSION_KEY] = (
+            result.removed_columns
+        )
+        st.session_state[ACTIVE_SNOWFLAKE_LOADED_AT_SESSION_KEY] = result.completed_at
+        st.success(f"Loaded {len(result.cleaned_df):,} respondent rows from Snowflake.")
+        active_project = active_snowflake_project_from_session()
+
+    active_project = active_snowflake_project_from_session()
+    if active_project:
+        status_col.caption(
+            f"Active Snowflake project: `{active_project['source_name']}` "
+            f"loaded at {active_project['loaded_at']}."
+        )
+        if active_project.get("removed_columns"):
+            with st.expander("Snowflake technical columns removed", expanded=False):
+                st.write(", ".join(active_project["removed_columns"]))
+    else:
+        status_col.caption("Select a Snowflake project and load it to begin setup.")
+
+    return active_project
+
+
 def read_excel_sheet(workbook_bytes: bytes, sheet_name: str) -> pd.DataFrame | None:
     try:
         return pd.read_excel(BytesIO(workbook_bytes), sheet_name=sheet_name, dtype=object)
@@ -5016,8 +6041,9 @@ def norm_filter_key(label: str) -> str:
 
 
 def reset_norm_filters() -> None:
-    for label, _aliases in NORM_FILTER_FIELDS:
-        st.session_state[norm_filter_key(label)] = []
+    for key in list(st.session_state.keys()):
+        if str(key).startswith(NORM_FILTER_SESSION_PREFIX):
+            st.session_state[key] = []
 
 
 def filter_key_matches_alias(normalized_key: str, aliases: list[str]) -> bool:
@@ -5232,8 +6258,17 @@ def render_saved_norm_filter_controls(saved_records: list[dict]) -> dict[str, li
     active_filter_descriptions: list[str] = []
     unavailable_filters: list[str] = []
     filter_columns = st.columns(3)
+    static_labels = [label for label, _aliases in NORM_FILTER_FIELDS]
+    filter_labels = [
+        label
+        for label in static_labels
+        if label in options_by_label
+    ]
+    filter_labels.extend(
+        sorted(label for label in options_by_label if label not in filter_labels)
+    )
 
-    for index, (label, _aliases) in enumerate(NORM_FILTER_FIELDS):
+    for index, label in enumerate(filter_labels):
         key = norm_filter_key(label)
         column_container = filter_columns[index % len(filter_columns)]
         options = options_by_label.get(label, [])
@@ -5280,9 +6315,6 @@ def render_saved_norm_filter_controls(saved_records: list[dict]) -> dict[str, li
     else:
         status_col.caption("No filters applied. Tables show total control vs test.")
 
-    if unavailable_filters:
-        st.caption("Unavailable filters: " + ", ".join(unavailable_filters))
-
     return selected_filters
 
 
@@ -5304,7 +6336,7 @@ def prompt_for_missing_project_metadata(
     st.subheader("Project metadata")
     st.caption(
         "These metadata fields are used as norm table filters. For each missing "
-        "field, type one value for the workbook or choose an existing variable."
+        "field, type one project-level value or choose an existing variable."
     )
 
     updated_df = df.copy()
@@ -5324,8 +6356,8 @@ def prompt_for_missing_project_metadata(
                 else display_variable_with_label(value, question_labels)
             ),
             help=(
-                "Choose an uploaded variable to use as this metadata field, "
-                "or type one workbook-level value."
+                "Choose a Snowflake variable to use as this metadata field, "
+                "or type one project-level value."
             ),
         )
 
@@ -6551,7 +7583,7 @@ def render_respondent_id_selector(
             else display_variable_with_label(value, question_labels)
         ),
         help=(
-            "Used to detect duplicate uploads. Select the respondent ID field if "
+            "Used to detect duplicate projects. Select the respondent ID field if "
             "the app cannot detect it automatically."
         ),
     )
@@ -6627,6 +7659,13 @@ def duplicate_match_label(match: dict | None) -> str:
         return ""
 
     record = match.get("record", {})
+    if match.get("method") == "snowflake_survey_key":
+        return (
+            "Snowflake SURVEY_KEY match with "
+            f"{record.get('uploaded_file', NOT_AVAILABLE)} "
+            f"({record.get('dataset_id', NOT_AVAILABLE)})"
+        )
+
     if match.get("method") == "respondent_id_overlap":
         return (
             f"{match.get('overlap_percent', 0):.1f}% respondent-ID overlap with "
@@ -6650,6 +7689,19 @@ def find_norm_database_duplicate_record(
     new_record: dict,
     overlap_threshold: float = DUPLICATE_RESPONDENT_ID_OVERLAP_THRESHOLD,
 ) -> dict | None:
+    new_snowflake_key = normalize_answer(new_record.get("snowflake_survey_key"))
+    if new_record.get("source_type") == "snowflake" and new_snowflake_key:
+        for saved_record in records:
+            if (
+                saved_record.get("source_type") == "snowflake"
+                and normalize_answer(saved_record.get("snowflake_survey_key")) == new_snowflake_key
+            ):
+                return {
+                    "record": saved_record,
+                    "method": "snowflake_survey_key",
+                    "overlap_percent": 100,
+                }
+
     new_hashes = new_record.get("respondent_id_hashes") or []
     new_content_fingerprint = new_record.get("data_content_fingerprint")
 
@@ -6747,6 +7799,82 @@ def norm_database_record_for_upload(
     }
 
 
+def norm_database_record_for_data_source(
+    source_type: str,
+    source_name: str | None,
+    source_key: str | None,
+    data_sheet: str | None,
+    data: pd.DataFrame,
+    group_column: str,
+    control_label: str,
+    test_label: str,
+    norm_questions: list[str],
+    included_mappings: dict[str, str],
+    denominator_settings: dict[str, str],
+    question_labels: dict[str, str] | None = None,
+    respondent_id_column: str | None = None,
+) -> dict:
+    respondent_id_column, respondent_id_hashes = respondent_id_hashes_for_data(
+        data,
+        question_labels,
+        respondent_id_column,
+    )
+    content_fingerprint = dataframe_content_fingerprint(data)
+    full_content_fingerprint = dataframe_content_fingerprint(data, ignore_project_metadata=False)
+    source_type = normalize_answer(source_type) or "unknown"
+    source_key = normalize_answer(source_key)
+    upload_fingerprint = normalized_hash(
+        "|".join(
+            [
+                source_type,
+                source_key or "",
+                normalize_answer(source_name) or "",
+                full_content_fingerprint,
+            ]
+        )
+    )
+    dataset_id = (
+        normalized_hash("|".join(respondent_id_hashes))[:16]
+        if respondent_id_hashes
+        else content_fingerprint[:16]
+    )
+    metadata_values = project_metadata_values(data)
+    record = {
+        "dataset_id": dataset_id,
+        "source_type": source_type,
+        "source_name": source_name or NOT_AVAILABLE,
+        "source_key": source_key or NOT_AVAILABLE,
+        "upload_fingerprint": upload_fingerprint,
+        "data_content_fingerprint": content_fingerprint,
+        "full_data_content_fingerprint": full_content_fingerprint,
+        "respondent_id_column": respondent_id_column or NOT_AVAILABLE,
+        "respondent_id_count": len(respondent_id_hashes),
+        "respondent_id_hashes": respondent_id_hashes,
+        "duplicate_overlap_threshold": DUPLICATE_RESPONDENT_ID_OVERLAP_THRESHOLD,
+        "uploaded_file": source_name or NOT_AVAILABLE,
+        "data_sheet": data_sheet or NOT_AVAILABLE,
+        "row_count": int(len(data)),
+        "column_count": int(len(data.columns)),
+        "norm_count": int(len(norm_questions)),
+        "group_column": group_column,
+        "control_label": control_label,
+        "test_label": test_label,
+        "metadata_values": metadata_values,
+        "norm_mappings": {
+            question: included_mappings.get(question, question)
+            for question in norm_questions
+        },
+        "denominator_settings": {
+            question: denominator_settings.get(question, DEFAULT_DENOMINATOR)
+            for question in norm_questions
+        },
+    }
+    if source_type == "snowflake":
+        record["snowflake_survey_key"] = source_key or NOT_AVAILABLE
+        record["snowflake_survey_name"] = source_name or NOT_AVAILABLE
+    return record
+
+
 def norm_database_duplicate_probe_for_data(
     workbook_bytes: bytes,
     uploaded_file_name: str | None,
@@ -6781,6 +7909,59 @@ def norm_database_duplicate_probe_for_data(
     }
 
 
+def norm_database_duplicate_probe_for_data_source(
+    source_type: str,
+    source_name: str | None,
+    source_key: str | None,
+    data_sheet: str | None,
+    data: pd.DataFrame,
+    question_labels: dict[str, str] | None = None,
+    respondent_id_column: str | None = None,
+) -> dict:
+    respondent_id_column, respondent_id_hashes = respondent_id_hashes_for_data(
+        data,
+        question_labels,
+        respondent_id_column,
+    )
+    content_fingerprint = dataframe_content_fingerprint(data)
+    full_content_fingerprint = dataframe_content_fingerprint(data, ignore_project_metadata=False)
+    source_type = normalize_answer(source_type) or "unknown"
+    source_key = normalize_answer(source_key)
+    record = {
+        "dataset_id": (
+            normalized_hash("|".join(respondent_id_hashes))[:16]
+            if respondent_id_hashes
+            else content_fingerprint[:16]
+        ),
+        "source_type": source_type,
+        "source_name": source_name or NOT_AVAILABLE,
+        "source_key": source_key or NOT_AVAILABLE,
+        "upload_fingerprint": normalized_hash(
+            "|".join(
+                [
+                    source_type,
+                    source_key or "",
+                    normalize_answer(source_name) or "",
+                    full_content_fingerprint,
+                ]
+            )
+        ),
+        "data_content_fingerprint": content_fingerprint,
+        "full_data_content_fingerprint": full_content_fingerprint,
+        "respondent_id_column": respondent_id_column or NOT_AVAILABLE,
+        "respondent_id_count": len(respondent_id_hashes),
+        "respondent_id_hashes": respondent_id_hashes,
+        "uploaded_file": source_name or NOT_AVAILABLE,
+        "data_sheet": data_sheet or NOT_AVAILABLE,
+        "row_count": int(len(data)),
+        "column_count": int(len(data.columns)),
+    }
+    if source_type == "snowflake":
+        record["snowflake_survey_key"] = source_key or NOT_AVAILABLE
+        record["snowflake_survey_name"] = source_name or NOT_AVAILABLE
+    return record
+
+
 def norm_database_rules_for_upload(
     source_questions: list[str],
     norm_questions: list[str],
@@ -6798,15 +7979,18 @@ def norm_database_rules_for_upload(
     question_type_settings: dict[str, str],
     saved_question_type_settings: dict[str, str],
     response_choice_settings: dict[str, dict] | None = None,
+    filter_settings: dict[str, bool] | None = None,
 ) -> dict:
     norm_rules = []
     norm_question_set = set(norm_questions)
+    filter_settings = filter_settings or {}
     for question in source_questions:
         is_included = question in norm_question_set
         norm_rules.append(
             {
                 "Source variable": question,
                 "Include": is_included,
+                "Filter": bool(filter_settings.get(question, False)),
                 "Norm / benchmark": (
                     included_mappings.get(question, question)
                     if is_included
@@ -6847,7 +8031,9 @@ def flatten_norm_database_record(record: dict) -> dict:
     row = {
         "Dataset ID": record.get("dataset_id", NOT_AVAILABLE),
         "Saved at": record.get("saved_at", NOT_AVAILABLE),
-        "Uploaded file": record.get("uploaded_file", NOT_AVAILABLE),
+        "Source": record.get("source_type", "upload"),
+        "Source name": record.get("uploaded_file", NOT_AVAILABLE),
+        "Snowflake survey key": record.get("snowflake_survey_key", NOT_AVAILABLE),
         "Data sheet": record.get("data_sheet", NOT_AVAILABLE),
         "Rows": record.get("row_count", NOT_AVAILABLE),
         "Columns": record.get("column_count", NOT_AVAILABLE),
@@ -6873,7 +8059,7 @@ def add_norm_database_context(
     context = {
         "Dataset ID": record.get("dataset_id", NOT_AVAILABLE),
         "Saved at": record.get("saved_at", NOT_AVAILABLE),
-        "Uploaded file": record.get("uploaded_file", NOT_AVAILABLE),
+        "Source name": record.get("uploaded_file", NOT_AVAILABLE),
         "Data sheet": record.get("data_sheet", NOT_AVAILABLE),
         "Metric": metric,
         "Source variable": source_question,
@@ -6928,6 +8114,7 @@ def write_norm_dataset_rules(
         columns=[
             "Source variable",
             "Include",
+            "Filter",
             "Norm / benchmark",
             "Denominator",
             "Question Type",
@@ -6969,6 +8156,9 @@ def write_norm_dataset_rules(
                     "Source response choice": source_choice,
                     "Target response choice": target_choice,
                     "Order": None,
+                    "Ignored": False,
+                    "NET / bucket": None,
+                    "Include individual": False,
                 }
             )
         for index, choice in enumerate(setting.get("order", []), start=1):
@@ -6978,8 +8168,35 @@ def write_norm_dataset_rules(
                     "Source response choice": None,
                     "Target response choice": choice,
                     "Order": index,
+                    "Ignored": False,
+                    "NET / bucket": None,
+                    "Include individual": False,
                 }
             )
+        for choice in setting.get("ignored", []):
+            response_choice_rows.append(
+                {
+                    "Norm / benchmark": norm,
+                    "Source response choice": None,
+                    "Target response choice": choice,
+                    "Order": None,
+                    "Ignored": True,
+                    "NET / bucket": None,
+                    "Include individual": False,
+                }
+            )
+        include_keys = include_individual_choice_keys(setting.get("include_individuals", []))
+        for net_label, choices in setting.get("nets", {}).items():
+            for choice in choices:
+                response_choice_rows.append({
+                    "Norm / benchmark": norm,
+                    "Source response choice": choice,
+                    "Target response choice": None,
+                    "Order": None,
+                    "Ignored": False,
+                    "NET / bucket": net_label,
+                    "Include individual": normalize_alias_key(choice) in include_keys,
+                })
     pd.DataFrame(
         response_choice_rows,
         columns=[
@@ -6987,6 +8204,9 @@ def write_norm_dataset_rules(
             "Source response choice",
             "Target response choice",
             "Order",
+            "Ignored",
+            "NET / bucket",
+            "Include individual",
         ],
     ).to_excel(
         writer,
@@ -7054,14 +8274,39 @@ def read_norm_dataset_rules(dataset_path: Path) -> dict | None:
         for _index, row in response_choice_settings_df.iterrows():
             norm = normalize_answer(row.get("Norm / benchmark"))
             target_choice = normalize_answer(row.get("Target response choice"))
-            if not norm or not target_choice:
+            source_choice = normalize_answer(row.get("Source response choice"))
+            net_label = normalize_answer(row.get("NET / bucket"))
+            ignored_value = normalize_answer(row.get("Ignored"))
+            include_individual_value = normalize_answer(row.get("Include individual"))
+            if not norm:
                 continue
 
             setting = response_choice_settings.setdefault(
                 norm,
-                {"mappings": {}, "order": []},
+                {
+                    "mappings": {},
+                    "order": [],
+                    "ignored": [],
+                    "nets": {},
+                    "include_individuals": [],
+                },
             )
-            source_choice = normalize_answer(row.get("Source response choice"))
+            if net_label and source_choice:
+                add_unique_net_choice(setting["nets"], net_label, source_choice)
+                if (include_individual_value or "").lower() in {"true", "1", "yes", "y"}:
+                    if source_choice not in setting["include_individuals"]:
+                        setting["include_individuals"].append(source_choice)
+                continue
+
+            if (ignored_value or "").lower() in {"true", "1", "yes", "y"}:
+                ignored_choice = target_choice or source_choice
+                if ignored_choice and ignored_choice not in setting["ignored"]:
+                    setting["ignored"].append(ignored_choice)
+                continue
+
+            if not target_choice:
+                continue
+
             if source_choice:
                 setting["mappings"][source_choice] = target_choice
 
@@ -7076,7 +8321,13 @@ def read_norm_dataset_rules(dataset_path: Path) -> dict | None:
                     order.append(target_choice)
             response_choice_settings.setdefault(
                 norm,
-                {"mappings": {}, "order": []},
+                {
+                    "mappings": {},
+                    "order": [],
+                    "ignored": [],
+                    "nets": {},
+                    "include_individuals": [],
+                },
             )["order"] = order
     except Exception:
         response_choice_settings = {}
@@ -7095,6 +8346,7 @@ def read_norm_dataset_rules(dataset_path: Path) -> dict | None:
             {
                 "Source variable": source_variable,
                 "Include": str(row.get("Include", True)).lower() != "false",
+                "Filter": truthy_setting(row.get("Filter", False)),
                 "Norm / benchmark": normalize_answer(row.get("Norm / benchmark")) or source_variable,
                 "Denominator": (
                     normalize_answer(row.get("Denominator"))
@@ -7259,7 +8511,7 @@ def save_norm_dataset_to_database(
                 else None
             )
             if existing_index is not None and not replace_existing:
-                return False, f"Possible duplicate upload: {duplicate_match_label(duplicate_match)}."
+                return False, f"Possible duplicate project: {duplicate_match_label(duplicate_match)}."
 
             if existing_index is not None:
                 backup_norm_database_to_uploaded_datasets(records)
@@ -7329,8 +8581,8 @@ def render_norm_database_save_controls(
 ) -> None:
     st.subheader("Save to norms database")
     st.caption(
-        "Saves the full audited upload, not temporary table filters. "
-        "Duplicate uploads are detected by respondent-ID overlap when available."
+        "Saves the full audited Snowflake project, not temporary table filters. "
+        "Duplicate projects are detected by Snowflake key or respondent-ID overlap."
     )
     render_persistence_status()
 
@@ -7363,18 +8615,18 @@ def render_norm_database_save_controls(
     if standards_change_issues:
         if standards_change_blocked:
             st.warning(
-                "This upload changes box-score rules from previous saved norms. "
+                "This project changes box-score rules from previous saved norms. "
                 "Confirm the standards change on the Survey Question Audit page before saving."
             )
         else:
             st.info(
-                "This upload has confirmed box-score rule changes. After saving, review "
+                "This project has confirmed box-score rule changes. After saving, review "
                 "Saved datasets and update previous datasets so the metrics stay consistent."
             )
 
     if existing_record:
         st.warning(
-            "Possible duplicate upload detected: "
+            "Possible duplicate project detected: "
             f"{duplicate_match_label(duplicate_match)}. "
             f"Saved at {existing_record.get('saved_at', NOT_AVAILABLE)} "
             f"as dataset {existing_record.get('dataset_id', NOT_AVAILABLE)}."
@@ -7447,6 +8699,7 @@ def saved_dataset_rules_editor_frame(rules: dict, data_columns: list[str]) -> pd
         rows.append(
             {
                 "Include": include,
+                "Filter": norm_rule_is_filter(rule),
                 "Source variable": source_variable,
                 "Norm / benchmark": norm if include else NA_NORM_OPTION,
                 "Denominator": (
@@ -7480,6 +8733,7 @@ def normalize_saved_dataset_rules_editor(
             continue
 
         include = bool(row.get("Include"))
+        is_filter = bool(row.get("Filter"))
         mapped_norm = normalize_answer(row.get("Norm / benchmark")) or source_variable
         denominator = normalize_answer(row.get("Denominator"))
         if denominator not in DENOMINATOR_OPTIONS:
@@ -7502,6 +8756,7 @@ def normalize_saved_dataset_rules_editor(
             {
                 "Source variable": source_variable,
                 "Include": include and mapped_norm != NA_NORM_OPTION,
+                "Filter": is_filter,
                 "Norm / benchmark": (
                     mapped_norm
                     if include and mapped_norm != NA_NORM_OPTION
@@ -7698,6 +8953,1344 @@ data_path = "uploaded_datasets"
         )
 
 
+def infer_control_test_labels(group_labels: list[str]) -> tuple[str | None, str | None]:
+    normalized_labels = [
+        label
+        for label in [normalize_answer(value) for value in group_labels]
+        if label
+    ]
+    if len(normalized_labels) < 2:
+        return None, None
+
+    control_label = next(
+        (
+            label
+            for label in normalized_labels
+            if normalize_alias_key(label) in {"control", "ctrl"}
+        ),
+        normalized_labels[0],
+    )
+    test_label = next(
+        (
+            label
+            for label in normalized_labels
+            if normalize_alias_key(label) in {"test", "variant", "exposed", "treatment"}
+            and label != control_label
+        ),
+        None,
+    )
+    if test_label is None:
+        test_label = next(
+            (label for label in normalized_labels if label != control_label),
+            None,
+        )
+    return control_label, test_label
+
+
+def snowflake_saved_survey_keys(records: list[dict]) -> set[str]:
+    return {
+        normalize_answer(record.get("snowflake_survey_key"))
+        for record in records
+        if record.get("source_type") == "snowflake"
+        and normalize_answer(record.get("snowflake_survey_key"))
+    }
+
+
+def snowflake_saved_record_for_key(records: list[dict], survey_key: str) -> dict | None:
+    normalized_key = normalize_answer(survey_key)
+    if not normalized_key:
+        return None
+    for record in records:
+        if (
+            record.get("source_type") == "snowflake"
+                and normalize_answer(record.get("snowflake_survey_key")) == normalized_key
+        ):
+            return record
+    return None
+
+
+def snowflake_assignment_key(
+    question: str,
+    question_label: str,
+    response_options: tuple[str, ...] | None = None,
+) -> str:
+    signature_source = {
+        "question": snowflake_signature_text(question_label) or snowflake_signature_text(question),
+        "response_options": list(response_options or []),
+    }
+    return normalized_hash(json.dumps(signature_source, sort_keys=True))[:16]
+
+
+def snowflake_norm_is_assignable(norm: str | None) -> bool:
+    normalized_norm = normalize_answer(norm)
+    if not normalized_norm or normalized_norm in {NA_NORM_OPTION, BLANK_NORM_OPTION}:
+        return False
+
+    filter_norm_keys = {
+        normalize_alias_key(label)
+        for label, _ in NORM_FILTER_FIELDS
+    }
+    return normalize_alias_key(normalized_norm) not in filter_norm_keys
+
+
+def snowflake_signature_text(value: object) -> str:
+    normalized = normalize_answer(value)
+    if not normalized:
+        return ""
+    return re.sub(r"\s+", " ", normalized).strip().casefold()
+
+
+def snowflake_response_option_signature(
+    df: pd.DataFrame,
+    question: str,
+    response_labels: dict[str, dict[str, str]],
+    question_labels: dict[str, str],
+    split_multi_select: bool,
+    delimiter: str,
+    question_type: str,
+    response_order: list[str] | None = None,
+) -> tuple[str, ...]:
+    options = response_options_for_question(
+        df,
+        question,
+        response_labels,
+        split_multi_select,
+        delimiter,
+        question_labels,
+        question_type,
+        response_order,
+    )
+    labels = [
+        snowflake_signature_text(display_response_label(question, option, response_labels))
+        for option in options
+    ]
+    return tuple(label for label in labels if label)
+
+
+def snowflake_question_response_signature(
+    question_label: str,
+    response_options: tuple[str, ...],
+) -> tuple[str, tuple[str, ...]]:
+    return snowflake_signature_text(question_label), response_options
+
+
+def snowflake_question_signature_for_data(
+    data: pd.DataFrame,
+    question: str,
+    question_labels: dict[str, str],
+    response_labels: dict[str, dict[str, str]] | None = None,
+    split_multi_select: bool = False,
+    delimiter: str = ";",
+) -> dict | None:
+    response_labels = response_labels or {}
+    if question not in data.columns:
+        return None
+
+    question_label = display_question_label(question, question_labels)
+    if is_default_filter_variable(question, question_label):
+        return None
+
+    question_type = guess_question_type(
+        data,
+        question,
+        question_labels,
+        response_labels,
+        split_multi_select,
+        delimiter,
+    )
+    if question_type in {"Ignore", "Open-End Text", "Numeric Data"}:
+        return None
+
+    response_options = snowflake_response_option_signature(
+        data,
+        question,
+        response_labels,
+        question_labels,
+        split_multi_select,
+        delimiter,
+        question_type,
+    )
+    if len(response_options) < 2:
+        return None
+
+    signature = snowflake_question_response_signature(
+        question_label,
+        response_options,
+    )
+    return {
+        "question": question,
+        "question_label": question_label,
+        "question_type": question_type,
+        "response_options": response_options,
+        "signature": signature,
+        "assignment_key": snowflake_assignment_key(
+            question,
+            question_label,
+            response_options,
+        ),
+    }
+
+
+def snowflake_project_profile(project: dict) -> dict:
+    data = project.get("data")
+    if project.get("Status") != "Loaded" or not isinstance(data, pd.DataFrame) or data.empty:
+        return {
+            "signatures": set(),
+            "signature_rows": [],
+            "fingerprint": "not-loaded",
+        }
+
+    question_labels = project.get("question_labels", {})
+    signature_rows = []
+    for question in project.get("candidate_questions", []):
+        signature_row = snowflake_question_signature_for_data(
+            data,
+            question,
+            question_labels,
+        )
+        if signature_row is not None:
+            signature_rows.append(signature_row)
+
+    signatures = {row["signature"] for row in signature_rows}
+    signature_payload = [
+        [question_text, list(response_options)]
+        for question_text, response_options in sorted(
+            signatures,
+            key=lambda item: (item[0], item[1]),
+        )
+    ]
+    return {
+        "signatures": signatures,
+        "signature_rows": signature_rows,
+        "fingerprint": normalized_hash(
+            json.dumps(signature_payload, sort_keys=True)
+        )[:16],
+    }
+
+
+def build_snowflake_project_type_groups(stage_projects: list[dict]) -> list[dict]:
+    groups_by_fingerprint: dict[str, dict] = {}
+
+    for project in stage_projects:
+        profile = snowflake_project_profile(project)
+        if project.get("Status") != "Loaded":
+            group_key = f"unloaded-{normalize_answer(project.get('survey_key')) or len(groups_by_fingerprint)}"
+        else:
+            group_key = profile["fingerprint"]
+        group = groups_by_fingerprint.setdefault(
+            group_key,
+            {
+                "group_id": group_key,
+                "projects": [],
+                "signatures": profile["signatures"],
+                "signature_rows": profile["signature_rows"],
+            },
+        )
+        group["projects"].append(project)
+
+    groups = []
+    for position, group in enumerate(groups_by_fingerprint.values(), start=1):
+        projects = group["projects"]
+        loaded_projects = [
+            project
+            for project in projects
+            if project.get("Status") == "Loaded"
+        ]
+        project_names = [
+            normalize_answer(project.get("source_name"))
+            or normalize_answer(project.get("Project"))
+            or NOT_AVAILABLE
+            for project in projects
+        ]
+        groups.append(
+            {
+                **group,
+                "label": (
+                    f"Group {position}: {len(loaded_projects):,} projects, "
+                    f"{len(group['signatures']):,} shared QNR signatures"
+                ),
+                "project_count": len(loaded_projects),
+                "signature_count": len(group["signatures"]),
+                "project_names": project_names,
+            }
+        )
+
+    return sorted(
+        groups,
+        key=lambda group: (
+            -int(group.get("project_count", 0)),
+            -int(group.get("signature_count", 0)),
+            group.get("group_id", ""),
+        ),
+    )
+
+
+def snowflake_group_display_frame(groups: list[dict]) -> pd.DataFrame:
+    rows = []
+    for index, group in enumerate(groups, start=1):
+        project_names = group.get("project_names", [])
+        rows.append(
+            {
+                "Group": f"Group {index}",
+                "Projects": int(group.get("project_count", 0)),
+                "QNR overlap": "100%" if group.get("project_count", 0) > 1 else "Single project",
+                "Shared QNR signatures": int(group.get("signature_count", 0)),
+                "Example projects": ", ".join(project_names[:3])
+                + (f", +{len(project_names) - 3} more" if len(project_names) > 3 else ""),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def build_saved_project_norm_signature_lookup() -> dict[tuple[str, tuple[str, ...]], list[dict]]:
+    signature_lookup: dict[tuple[str, tuple[str, ...]], list[dict]] = {}
+    records = load_norm_database_manifest()
+
+    for record in records:
+        dataset_id = normalize_answer(record.get("dataset_id"))
+        if not dataset_id:
+            continue
+
+        dataset_path = norm_database_dataset_path(dataset_id)
+        if not dataset_path.exists():
+            continue
+
+        rules = read_norm_dataset_rules(dataset_path)
+        if not rules:
+            continue
+
+        try:
+            source_data = pd.read_excel(
+                dataset_path,
+                sheet_name=NORM_DATASET_RESPONDENT_SHEET,
+                dtype=object,
+            )
+        except Exception:
+            continue
+
+        response_labels = rules.get("response_labels", {})
+        question_labels = rules.get("question_labels", {})
+        response_choice_settings = rules.get("response_choice_settings", {})
+        split_multi_select = bool(rules.get("split_multi_select", False))
+        delimiter = rules.get("delimiter", ";")
+
+        for rule in rules.get("norm_rules", []):
+            source_variable = normalize_answer(rule.get("Source variable"))
+            norm = normalize_answer(rule.get("Norm / benchmark"))
+            if (
+                not source_variable
+                or source_variable not in source_data.columns
+                or not norm_rule_is_included(rule)
+                or not snowflake_norm_is_assignable(norm)
+            ):
+                continue
+
+            question_type = normalize_question_type(rule.get("Question Type"))
+            norm_response_settings = response_choice_settings_for_norm(
+                response_choice_settings,
+                norm or source_variable,
+            )
+            response_options = snowflake_response_option_signature(
+                source_data,
+                source_variable,
+                response_labels,
+                question_labels,
+                split_multi_select,
+                delimiter,
+                question_type,
+                norm_response_settings.get("order", []),
+            )
+            if not response_options:
+                continue
+
+            question_label = (
+                normalize_answer(question_labels.get(source_variable))
+                or source_variable
+            )
+            signature = snowflake_question_response_signature(
+                question_label,
+                response_options,
+            )
+            signature_lookup.setdefault(signature, []).append(
+                {
+                    "norm": norm,
+                    "question_type": question_type,
+                    "box_scores": normalize_box_score_list(rule.get("Box scores")),
+                    "source_name": record.get("uploaded_file", NOT_AVAILABLE),
+                    "dataset_id": dataset_id,
+                }
+            )
+
+    return signature_lookup
+
+
+def snowflake_exact_signature_match(
+    signature_lookup: dict[tuple[str, tuple[str, ...]], list[dict]],
+    signature: tuple[str, tuple[str, ...]],
+) -> dict | None:
+    matches = signature_lookup.get(signature, [])
+    if not matches:
+        return None
+
+    norm_keys = {
+        normalize_answer(match.get("norm"))
+        for match in matches
+        if snowflake_norm_is_assignable(match.get("norm"))
+    }
+    question_type_keys = {
+        normalize_question_type(match.get("question_type"))
+        for match in matches
+    }
+    box_score_keys = {
+        tuple(normalize_box_score_list(match.get("box_scores")))
+        for match in matches
+    }
+    if len(norm_keys) != 1 or len(question_type_keys) != 1 or len(box_score_keys) != 1:
+        return {
+            "conflict": True,
+            "match_count": len(matches),
+        }
+
+    return {
+        "norm": next(iter(norm_keys)),
+        "question_type": next(iter(question_type_keys)),
+        "box_scores": list(next(iter(box_score_keys))),
+        "match_count": len(matches),
+        "source_name": matches[0].get("source_name", NOT_AVAILABLE),
+    }
+
+
+def snowflake_exact_assignment_suggestion(
+    question: str,
+    question_label: str,
+    signature: tuple[str, tuple[str, ...]],
+    signature_lookup: dict[tuple[str, tuple[str, ...]], list[dict]],
+) -> dict[str, object]:
+    if is_default_filter_variable(question, question_label):
+        return {
+            "decision": "Filter only",
+            "norm": "",
+            "confidence": SNOWFLAKE_AUTO_ASSIGNMENT_CONFIDENCE,
+            "source": "Default filter",
+        }
+
+    match = snowflake_exact_signature_match(signature_lookup, signature)
+    if match and match.get("conflict"):
+        return {
+            "decision": "Needs decision",
+            "norm": "",
+            "confidence": 0,
+            "source": f"Conflicting exact saved matches ({match.get('match_count', 0)})",
+        }
+    if match and snowflake_norm_is_assignable(match.get("norm")):
+        return {
+            "decision": "Use assigned norm",
+            "norm": normalize_answer(match.get("norm")) or "",
+            "confidence": SNOWFLAKE_AUTO_ASSIGNMENT_CONFIDENCE,
+            "source": (
+                "Saved project exact question/options match "
+                f"({match.get('match_count', 1)})"
+            ),
+            "question_type": match.get("question_type"),
+            "box_scores": match.get("box_scores", []),
+        }
+
+    return {
+        "decision": "Needs decision",
+        "norm": "",
+        "confidence": 0,
+        "source": "No exact saved question/options match",
+    }
+
+
+def snowflake_review_candidate_questions(
+    data: pd.DataFrame,
+    group_column: str,
+    question_labels: dict[str, str],
+) -> list[str]:
+    questions: list[str] = []
+    for column in data.columns:
+        if column == group_column:
+            continue
+        question_label = display_question_label(column, question_labels)
+        if is_default_na_metadata_variable(column) or is_project_metadata_variable(column):
+            continue
+        questions.append(column)
+    return questions
+
+
+def prepare_snowflake_stage_project(
+    source_name: str,
+    survey_key: str,
+    raw_df: pd.DataFrame,
+) -> dict:
+    result = ingest_snowflake_dataframe(raw_df, source_name)
+    data = result.cleaned_df
+    question_labels = result.question_labels
+
+    if data.empty:
+        return {
+            "Project": source_name,
+            "Status": "Needs review",
+            "Message": "Snowflake returned no respondent rows.",
+            "source_name": source_name,
+            "survey_key": survey_key,
+            "data": data,
+            "question_labels": question_labels,
+            "candidate_questions": [],
+        }
+
+    columns = list(data.columns)
+    group_column = result.cell_column or columns[default_group_column_index(columns)]
+    group_labels = (
+        data[group_column]
+        .map(normalize_answer)
+        .dropna()
+        .drop_duplicates()
+        .tolist()
+        if group_column in data.columns
+        else []
+    )
+    control_label, test_label = infer_control_test_labels(group_labels)
+    if not control_label or not test_label or control_label == test_label:
+        return {
+            "Project": source_name,
+            "Status": "Needs review",
+            "Message": "Could not infer distinct control/test labels.",
+            "source_name": source_name,
+            "survey_key": survey_key,
+            "data": data,
+            "question_labels": question_labels,
+            "group_column": group_column,
+            "candidate_questions": [],
+        }
+
+    candidate_questions = snowflake_review_candidate_questions(
+        data,
+        group_column,
+        question_labels,
+    )
+    return {
+        "Project": source_name,
+        "Status": "Loaded",
+        "Message": "Ready for question assignment.",
+        "Rows": len(data),
+        "Questions": len(candidate_questions),
+        "source_name": source_name,
+        "survey_key": survey_key,
+        "data": data,
+        "question_labels": question_labels,
+        "removed_columns": result.removed_columns,
+        "group_column": group_column,
+        "control_label": control_label,
+        "test_label": test_label,
+        "candidate_questions": candidate_questions,
+    }
+
+
+def most_common_text(values: list[str], default: str = "") -> str:
+    counts: dict[str, int] = {}
+    for value in values:
+        normalized_value = normalize_answer(value)
+        if not normalized_value:
+            continue
+        counts[normalized_value] = counts.get(normalized_value, 0) + 1
+    if not counts:
+        return default
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+
+def build_snowflake_assignment_frame(stage_projects: list[dict]) -> pd.DataFrame:
+    signature_lookup = build_saved_project_norm_signature_lookup()
+    response_labels: dict[str, dict[str, str]] = {}
+    split_multi_select = False
+    delimiter = ";"
+    question_rows: dict[str, dict] = {}
+
+    for project in stage_projects:
+        if project.get("Status") != "Loaded":
+            continue
+        data = project.get("data")
+        if not isinstance(data, pd.DataFrame) or data.empty:
+            continue
+        question_labels = project.get("question_labels", {})
+        for question in project.get("candidate_questions", []):
+            signature_row = snowflake_question_signature_for_data(
+                data,
+                question,
+                question_labels,
+                response_labels,
+                split_multi_select,
+                delimiter,
+            )
+            if signature_row is None:
+                continue
+            question_label = signature_row["question_label"]
+            assignment_key = signature_row["assignment_key"]
+            suggestion = snowflake_exact_assignment_suggestion(
+                question,
+                question_label,
+                signature_row["signature"],
+                signature_lookup,
+            )
+            question_type = normalize_question_type(
+                suggestion.get("question_type") or signature_row["question_type"]
+            )
+            box_scores = normalize_box_score_list(suggestion.get("box_scores", []))
+            row = question_rows.setdefault(
+                assignment_key,
+                {
+                    "Assignment key": assignment_key,
+                    "Question Text": question_label,
+                    "Source variables": [],
+                    "Projects": [],
+                    "Question Types": [],
+                    "Suggested norm/benchmark": normalize_answer(suggestion.get("norm")) or "",
+                    "Confidence": int(suggestion.get("confidence") or 0),
+                    "Match source": suggestion.get("source", ""),
+                    "Decision": suggestion.get("decision", "Needs decision"),
+                    "Norm / benchmark": normalize_answer(suggestion.get("norm")) or BLANK_NORM_OPTION,
+                    "Custom norm/benchmark": "",
+                    "Filter": bool(is_default_filter_variable(question, question_label)),
+                    "T2B": "T2B" in box_scores,
+                    "T3B": "T3B" in box_scores,
+                    "B2B": "B2B" in box_scores,
+                    "B3B": "B3B" in box_scores,
+                    "Answer Choices": summarize_response_options(
+                        data,
+                        question,
+                        response_labels,
+                        split_multi_select,
+                        delimiter,
+                        question_labels,
+                        question_type,
+                    ),
+                },
+            )
+            if suggestion.get("confidence", 0) > row["Confidence"]:
+                row["Suggested norm/benchmark"] = normalize_answer(suggestion.get("norm")) or ""
+                row["Confidence"] = int(suggestion.get("confidence") or 0)
+                row["Match source"] = suggestion.get("source", "")
+                row["Decision"] = suggestion.get("decision", "Needs decision")
+                row["Norm / benchmark"] = normalize_answer(suggestion.get("norm")) or BLANK_NORM_OPTION
+            if question not in row["Source variables"]:
+                row["Source variables"].append(question)
+            project_name = normalize_answer(project.get("source_name")) or normalize_answer(project.get("Project"))
+            if project_name and project_name not in row["Projects"]:
+                row["Projects"].append(project_name)
+            row["Question Types"].append(question_type)
+            row["Filter"] = bool(row["Filter"] or is_default_filter_variable(question, question_label))
+            row["T2B"] = bool(row["T2B"] or "T2B" in box_scores)
+            row["T3B"] = bool(row["T3B"] or "T3B" in box_scores)
+            row["B2B"] = bool(row["B2B"] or "B2B" in box_scores)
+            row["B3B"] = bool(row["B3B"] or "B3B" in box_scores)
+
+    rows = []
+    for row in question_rows.values():
+        question_type = most_common_text(row.pop("Question Types"), "Single-Select")
+        source_variables = row.pop("Source variables")
+        projects = row.pop("Projects")
+        rows.append(
+            {
+                **row,
+                "Project count": len(projects),
+                "Source variables": ", ".join(source_variables[:4])
+                + (f", +{len(source_variables) - 4} more" if len(source_variables) > 4 else ""),
+                "Projects": ", ".join(projects[:4])
+                + (f", +{len(projects) - 4} more" if len(projects) > 4 else ""),
+                "Question Type": question_type,
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame()
+
+    frame = pd.DataFrame(rows)
+    return frame.sort_values(
+        by=["Decision", "Question Text"],
+        key=lambda series: series.map(normalize_sort_text),
+    ).reset_index(drop=True)
+
+
+def resolved_snowflake_assignment_norm(row: dict) -> str | None:
+    decision = normalize_answer(row.get("Decision"))
+    if decision == "Use assigned norm":
+        norm = normalize_answer(row.get("Norm / benchmark"))
+        if norm and norm not in {BLANK_NORM_OPTION, NA_NORM_OPTION}:
+            return norm
+    if decision == "Create new norm":
+        return normalize_answer(row.get("Custom norm/benchmark"))
+    return None
+
+
+def snowflake_assignment_rows_by_key(assignment_frame: pd.DataFrame) -> dict[str, dict]:
+    rows: dict[str, dict] = {}
+    if assignment_frame.empty:
+        return rows
+    for row in assignment_frame.to_dict(orient="records"):
+        assignment_key = normalize_answer(row.get("Assignment key"))
+        if not assignment_key:
+            question_text = normalize_answer(row.get("Question Text")) or ""
+            assignment_key = snowflake_assignment_key(question_text, question_text)
+        rows[assignment_key] = row
+    return rows
+
+
+def validate_snowflake_assignment_frame(assignment_frame: pd.DataFrame) -> list[dict]:
+    issues: list[dict] = []
+    if assignment_frame.empty:
+        return [{"Question Text": NOT_AVAILABLE, "Issue": "No questions were loaded."}]
+
+    for row in assignment_frame.to_dict(orient="records"):
+        decision = normalize_answer(row.get("Decision")) or "Needs decision"
+        question_text = normalize_answer(row.get("Question Text")) or NOT_AVAILABLE
+        if decision == "Needs decision":
+            issues.append(
+                {
+                    "Question Text": question_text,
+                    "Issue": "Choose an assignment, filter-only, or exclude.",
+                }
+            )
+            continue
+        if decision == "Use assigned norm" and not resolved_snowflake_assignment_norm(row):
+            issues.append(
+                {
+                    "Question Text": question_text,
+                    "Issue": "Select an existing norm/benchmark.",
+                }
+            )
+        if decision == "Create new norm" and not resolved_snowflake_assignment_norm(row):
+            issues.append(
+                {
+                    "Question Text": question_text,
+                    "Issue": "Type a custom norm/benchmark name.",
+                }
+            )
+    return issues
+
+
+def persist_snowflake_assignment_settings(assignment_frame: pd.DataFrame) -> None:
+    saved_mappings = load_norm_mapping_settings()
+    saved_box_scores = load_box_score_settings()
+    saved_question_types = load_question_type_settings()
+    na_aliases: set[str] = set()
+
+    for row in assignment_frame.to_dict(orient="records"):
+        question_text = normalize_answer(row.get("Question Text"))
+        if not question_text:
+            continue
+        decision = normalize_answer(row.get("Decision"))
+        norm = resolved_snowflake_assignment_norm(row)
+        question_type = normalize_question_type(row.get("Question Type"))
+
+        if norm and snowflake_norm_is_assignable(norm):
+            saved_mappings[question_text] = norm
+            saved_box_scores[question_text] = [
+                score
+                for score in BOX_SCORE_OPTIONS
+                if bool(row.get(score))
+            ]
+            saved_question_types[question_text] = question_type
+            continue
+
+        if decision in {"Filter only", "Exclude"}:
+            saved_mappings[question_text] = NA_NORM_OPTION
+            saved_box_scores[question_text] = []
+            saved_question_types[question_text] = (
+                question_type if decision == "Filter only" else "Ignore"
+            )
+            alias = normalize_alias_key(question_text)
+            if alias:
+                na_aliases.add(alias)
+
+    save_norm_mapping_settings(saved_mappings)
+    save_box_score_settings(saved_box_scores)
+    save_question_type_settings(saved_question_types)
+    if na_aliases:
+        merge_na_alias_settings(na_aliases)
+
+
+def save_prepared_snowflake_norm_dataset(
+    project: dict,
+    assignment_rows: dict[str, dict],
+    replace_existing: bool = True,
+) -> dict:
+    source_name = normalize_answer(project.get("source_name")) or project.get("Project", NOT_AVAILABLE)
+    survey_key = normalize_answer(project.get("survey_key")) or ""
+    data = project.get("data")
+    question_labels = project.get("question_labels", {})
+    group_column = project.get("group_column")
+    control_label = project.get("control_label")
+    test_label = project.get("test_label")
+    candidate_questions = project.get("candidate_questions", [])
+    response_labels: dict[str, dict[str, str]] = {}
+    split_multi_select = False
+    delimiter = ";"
+
+    if project.get("Status") != "Loaded":
+        return {
+            "Project": source_name,
+            "Status": "Needs review",
+            "Message": project.get("Message", "Project was not ready for saving."),
+        }
+    if not isinstance(data, pd.DataFrame) or data.empty:
+        return {
+            "Project": source_name,
+            "Status": "Needs review",
+            "Message": "Snowflake returned no respondent rows.",
+        }
+    if not group_column or not control_label or not test_label or control_label == test_label:
+        return {
+            "Project": source_name,
+            "Status": "Needs review",
+            "Message": "Could not infer distinct control/test labels.",
+        }
+
+    norm_questions: list[str] = []
+    included_mappings: dict[str, str] = {}
+    box_score_settings: dict[str, list[str]] = {}
+    question_type_settings: dict[str, str] = {}
+    filter_settings: dict[str, bool] = {}
+
+    for question in candidate_questions:
+        question_label = display_question_label(question, question_labels)
+        signature_row = snowflake_question_signature_for_data(
+            data,
+            question,
+            question_labels,
+            response_labels,
+            split_multi_select,
+            delimiter,
+        )
+        assignment_key = (
+            signature_row["assignment_key"]
+            if signature_row is not None
+            else snowflake_assignment_key(question, question_label)
+        )
+        assignment_row = assignment_rows.get(assignment_key)
+        if not assignment_row:
+            continue
+
+        decision = normalize_answer(assignment_row.get("Decision")) or "Needs decision"
+        question_type = normalize_question_type(assignment_row.get("Question Type"))
+        filter_settings[question] = bool(assignment_row.get("Filter")) or decision == "Filter only"
+
+        if decision == "Exclude":
+            question_type_settings[question] = "Ignore"
+            continue
+
+        question_type_settings[question] = question_type
+        norm = resolved_snowflake_assignment_norm(assignment_row)
+        if not snowflake_norm_is_assignable(norm) or question_type == "Ignore":
+            continue
+
+        included_mappings[question] = normalize_answer(norm) or question_label
+        norm_questions.append(question)
+        box_score_settings[question] = [
+            score
+            for score in BOX_SCORE_OPTIONS
+            if bool(assignment_row.get(score))
+        ]
+
+    if not norm_questions:
+        return {
+            "Project": source_name,
+            "Status": "Needs review",
+            "Message": "No questions were assigned to norms.",
+        }
+
+    filter_questions = [
+        question
+        for question, is_filter in filter_settings.items()
+        if is_filter
+    ]
+    response_choice_questions = ordered_unique(norm_questions + filter_questions)
+    response_choice_mappings = {
+        question: included_mappings.get(question, question)
+        for question in response_choice_questions
+    }
+    response_choice_settings = load_response_choice_settings()
+    data_for_save, response_labels = apply_response_choice_settings_to_upload(
+        data,
+        response_choice_questions,
+        response_choice_mappings,
+        response_labels,
+        question_labels,
+        question_type_settings,
+        split_multi_select,
+        delimiter,
+        response_choice_settings,
+    )
+    saved_denominators = load_denominator_settings()
+    denominator_settings = {
+        question: (
+            saved_denominators.get(question)
+            or saved_denominators.get(display_question_label(question, question_labels))
+            or DEFAULT_DENOMINATOR
+        )
+        for question in norm_questions
+    }
+    respondent_id_column = respondent_id_column_for_data(
+        data_for_save,
+        question_labels,
+    )
+    record = norm_database_record_for_data_source(
+        "snowflake",
+        source_name,
+        survey_key,
+        "Snowflake",
+        data_for_save,
+        group_column,
+        control_label,
+        test_label,
+        norm_questions,
+        included_mappings,
+        denominator_settings,
+        question_labels,
+        respondent_id_column,
+    )
+    saved_records = load_norm_database_manifest()
+    existing_record = snowflake_saved_record_for_key(saved_records, survey_key)
+    if (
+        existing_record
+        and existing_record.get("full_data_content_fingerprint")
+        == record.get("full_data_content_fingerprint")
+    ):
+        return {
+            "Project": source_name,
+            "Status": "Current",
+            "Message": "Already saved with the latest Snowflake data.",
+            "Rows": record.get("row_count", 0),
+            "Norms": record.get("norm_count", 0),
+        }
+    if existing_record and not replace_existing:
+        return {
+            "Project": source_name,
+            "Status": "Skipped",
+            "Message": "Already saved. Enable refresh existing projects to replace it.",
+            "Rows": record.get("row_count", 0),
+            "Norms": record.get("norm_count", 0),
+        }
+
+    tables = build_norm_tables(
+        data_for_save,
+        norm_questions,
+        included_mappings,
+        group_column,
+        control_label,
+        test_label,
+        denominator_settings,
+        split_multi_select,
+        delimiter,
+        response_labels,
+        question_labels,
+        box_score_settings,
+        {},
+        question_type_settings,
+        {},
+        response_choice_settings,
+    )
+    rules = norm_database_rules_for_upload(
+        candidate_questions or norm_questions,
+        norm_questions,
+        included_mappings,
+        group_column,
+        control_label,
+        test_label,
+        denominator_settings,
+        split_multi_select,
+        delimiter,
+        response_labels,
+        question_labels,
+        box_score_settings,
+        {},
+        question_type_settings,
+        {},
+        response_choice_settings,
+        filter_settings,
+    )
+    success, message = save_norm_dataset_to_database(
+        record,
+        tables,
+        data_for_save,
+        rules,
+        raw_workbook_bytes=None,
+        replace_existing=replace_existing,
+    )
+    return {
+        "Project": source_name,
+        "Status": "Saved" if success else "Error",
+        "Message": message,
+        "Rows": record.get("row_count", 0),
+        "Norms": record.get("norm_count", 0),
+    }
+
+
+def render_snowflake_assignment_review(
+    stage_projects: list[dict],
+    replace_existing: bool,
+) -> None:
+    st.markdown("**Staged Snowflake projects**")
+    stage_frame = pd.DataFrame(
+        [
+            {
+                "Project": project.get("Project", project.get("source_name", NOT_AVAILABLE)),
+                "Status": project.get("Status", NOT_AVAILABLE),
+                "Rows": project.get("Rows", 0),
+                "Questions": project.get("Questions", 0),
+                "Message": project.get("Message", NOT_AVAILABLE),
+            }
+            for project in stage_projects
+        ]
+    )
+    render_vn_table(stage_frame.fillna(NOT_AVAILABLE))
+
+    project_groups = [
+        group
+        for group in build_snowflake_project_type_groups(stage_projects)
+        if group.get("project_count", 0) > 0
+    ]
+    if not project_groups:
+        st.info("No loaded Snowflake projects are ready for group audit.")
+        return
+
+    st.markdown("**Project type groups**")
+    render_vn_table(snowflake_group_display_frame(project_groups).fillna(NOT_AVAILABLE))
+
+    group_by_id = {group["group_id"]: group for group in project_groups}
+    group_ids = [group["group_id"] for group in project_groups]
+    if st.session_state.get(SNOWFLAKE_SELECTED_GROUP_SESSION_KEY) not in group_ids:
+        st.session_state[SNOWFLAKE_SELECTED_GROUP_SESSION_KEY] = group_ids[0]
+    selected_group_id = st.selectbox(
+        "Project type group to audit",
+        group_ids,
+        format_func=lambda group_id: group_by_id[group_id]["label"],
+        key=SNOWFLAKE_SELECTED_GROUP_SESSION_KEY,
+    )
+    selected_group = group_by_id[selected_group_id]
+    active_stage_projects = [
+        project
+        for project in selected_group.get("projects", [])
+        if project.get("Status") == "Loaded"
+    ]
+
+    st.markdown("**Bulk question assignment**")
+    assignment_frame = build_snowflake_assignment_frame(active_stage_projects)
+    if assignment_frame.empty:
+        st.info("No reviewable Snowflake questions were found for this project type group.")
+        return
+
+    norm_catalog = build_norm_catalog(
+        [],
+        load_norm_mapping_settings(),
+        load_saved_norm_rule_history(),
+    )
+    norm_options = [BLANK_NORM_OPTION, NA_NORM_OPTION, *norm_catalog]
+    for norm in assignment_frame["Norm / benchmark"].dropna().tolist():
+        if norm and norm not in norm_options:
+            norm_options.append(norm)
+
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("Unique questions", f"{len(assignment_frame):,}")
+    metric_cols[1].metric(
+        "Auto 10/10",
+        f"{int((assignment_frame['Confidence'] == SNOWFLAKE_AUTO_ASSIGNMENT_CONFIDENCE).sum()):,}",
+    )
+    metric_cols[2].metric(
+        "Need decisions",
+        f"{int((assignment_frame['Decision'] == 'Needs decision').sum()):,}",
+    )
+    metric_cols[3].metric(
+        "Projects in group",
+        f"{len(active_stage_projects):,}",
+    )
+    st.caption(
+        "Only exact saved-project question text plus response-option matches are "
+        "pre-assigned at 10/10. Anything else must be assigned, marked filter-only, "
+        "or excluded before projects can be saved."
+    )
+
+    editor_version = st.session_state.get(
+        SNOWFLAKE_ASSIGNMENT_EDITOR_VERSION_SESSION_KEY,
+        0,
+    )
+    edited_assignments = st.data_editor(
+        assignment_frame,
+        key=f"snowflake_assignment_editor_{editor_version}_{selected_group_id}",
+        use_container_width=True,
+        hide_index=True,
+        num_rows="fixed",
+        column_order=[
+            "Question Text",
+            "Source variables",
+            "Project count",
+            "Projects",
+            "Suggested norm/benchmark",
+            "Confidence",
+            "Match source",
+            "Decision",
+            "Norm / benchmark",
+            "Custom norm/benchmark",
+            "Filter",
+            "Question Type",
+            "T2B",
+            "T3B",
+            "B2B",
+            "B3B",
+            "Answer Choices",
+        ],
+        column_config={
+            "Question Text": st.column_config.TextColumn(
+                "Question Text",
+                disabled=True,
+                width=420,
+            ),
+            "Source variables": st.column_config.TextColumn(
+                "Source variables",
+                disabled=True,
+                width=260,
+            ),
+            "Project count": st.column_config.NumberColumn(
+                "Project count",
+                disabled=True,
+                width=120,
+            ),
+            "Projects": st.column_config.TextColumn(
+                "Projects",
+                disabled=True,
+                width=340,
+            ),
+            "Suggested norm/benchmark": st.column_config.TextColumn(
+                "Suggested norm/benchmark",
+                disabled=True,
+                width=220,
+            ),
+            "Confidence": st.column_config.NumberColumn(
+                "Confidence",
+                disabled=True,
+                min_value=0,
+                max_value=10,
+                width=100,
+            ),
+            "Match source": st.column_config.TextColumn(
+                "Match source",
+                disabled=True,
+                width=180,
+            ),
+            "Decision": st.column_config.SelectboxColumn(
+                "Decision",
+                options=SNOWFLAKE_ASSIGNMENT_DECISIONS,
+                required=True,
+                width=170,
+            ),
+            "Norm / benchmark": st.column_config.SelectboxColumn(
+                "Norm / benchmark",
+                options=norm_options,
+                required=False,
+                width=220,
+            ),
+            "Custom norm/benchmark": st.column_config.TextColumn(
+                "Custom norm/benchmark",
+                width=240,
+            ),
+            "Filter": st.column_config.CheckboxColumn(
+                "Filter",
+                width="small",
+            ),
+            "Question Type": st.column_config.SelectboxColumn(
+                "Question Type",
+                options=QUESTION_TYPES,
+                required=True,
+                width=170,
+            ),
+            "T2B": st.column_config.CheckboxColumn("T2B", width="small"),
+            "T3B": st.column_config.CheckboxColumn("T3B", width="small"),
+            "B2B": st.column_config.CheckboxColumn("B2B", width="small"),
+            "B3B": st.column_config.CheckboxColumn("B3B", width="small"),
+            "Answer Choices": st.column_config.TextColumn(
+                "Answer Choices",
+                disabled=True,
+                width=620,
+            ),
+        },
+    )
+
+    issues = validate_snowflake_assignment_frame(edited_assignments)
+    if issues:
+        st.warning("Finish the Snowflake question assignments before saving.")
+        render_vn_table(pd.DataFrame(issues).head(25))
+
+    action_cols = st.columns(2)
+    if action_cols[0].button(
+        "Clear staged Snowflake projects",
+        use_container_width=True,
+    ):
+        st.session_state.pop(SNOWFLAKE_BULK_STAGE_SESSION_KEY, None)
+        st.session_state[SNOWFLAKE_ASSIGNMENT_EDITOR_VERSION_SESSION_KEY] = (
+            st.session_state.get(SNOWFLAKE_ASSIGNMENT_EDITOR_VERSION_SESSION_KEY, 0) + 1
+        )
+        st.rerun()
+
+    if action_cols[1].button(
+        "Save reviewed group to norms database",
+        disabled=bool(issues),
+        use_container_width=True,
+    ):
+        persist_snowflake_assignment_settings(edited_assignments)
+        assignment_rows = snowflake_assignment_rows_by_key(edited_assignments)
+        results = []
+        progress = st.progress(0)
+        for index, project in enumerate(active_stage_projects, start=1):
+            with st.spinner(f"Saving {project.get('Project', project.get('source_name', 'Snowflake project'))}..."):
+                results.append(
+                    save_prepared_snowflake_norm_dataset(
+                        project,
+                        assignment_rows,
+                        replace_existing=replace_existing,
+                    )
+                )
+            progress.progress(index / max(len(active_stage_projects), 1))
+        st.session_state["snowflake_sync_results"] = results
+        render_vn_table(pd.DataFrame(results).fillna(NOT_AVAILABLE))
+
+
+def render_snowflake_sync_controls(saved_records: list[dict]) -> None:
+    st.markdown("**Snowflake bulk load**")
+    session = get_snowflake_session()
+    if session is None:
+        st.warning(
+            "Snowflake is not connected. Set Snowflake credentials in Streamlit "
+            "secrets or environment variables before loading projects."
+        )
+        return
+
+    try:
+        survey_options = build_survey_options(load_available_surveys(session))
+    except Exception as exc:
+        st.error(f"Could not load Snowflake projects: {exc}")
+        return
+
+    if not survey_options:
+        st.info("No Snowflake projects were found.")
+        return
+
+    saved_keys = snowflake_saved_survey_keys(saved_records)
+    new_labels = [
+        label
+        for label, key in survey_options.items()
+        if key and key not in saved_keys
+    ]
+    all_labels = [label for label, key in survey_options.items() if key]
+
+    metric_cols = st.columns(3)
+    metric_cols[0].metric("Snowflake projects", f"{len(all_labels):,}")
+    metric_cols[1].metric("Saved Snowflake projects", f"{len(saved_keys):,}")
+    metric_cols[2].metric("New projects", f"{len(new_labels):,}")
+
+    refresh_existing = st.checkbox(
+        "Refresh already saved Snowflake projects when reviewed projects are saved",
+        value=True,
+        key="snowflake_sync_refresh_existing",
+    )
+    selectable_labels = new_labels
+    project_rows = [
+        {
+            "Add": False,
+            "Project": label.rsplit(" [", 1)[0],
+            "Survey key": key,
+        }
+        for label in selectable_labels
+        for key in [survey_options.get(label, "")]
+        if key
+    ]
+    if project_rows:
+        edited_projects = st.data_editor(
+            pd.DataFrame(project_rows),
+            key="snowflake_project_checkbox_picker",
+            use_container_width=True,
+            hide_index=True,
+            num_rows="fixed",
+            column_config={
+                "Add": st.column_config.CheckboxColumn(
+                    "Add",
+                    help="Load this Snowflake project into the audit batch.",
+                    width="small",
+                ),
+                "Project": st.column_config.TextColumn(
+                    "Project",
+                    disabled=True,
+                    width=520,
+                ),
+                "Survey key": st.column_config.TextColumn(
+                    "Survey key",
+                    disabled=True,
+                    width=220,
+                ),
+            },
+        )
+    else:
+        edited_projects = pd.DataFrame(columns=["Add", "Project", "Survey key"])
+        st.caption("No Snowflake projects are waiting to load.")
+
+    key_to_label = {key: label for label, key in survey_options.items() if key}
+    selected_keys = [
+        normalize_answer(row.get("Survey key"))
+        for row in edited_projects.to_dict(orient="records")
+        if bool(row.get("Add")) and normalize_answer(row.get("Survey key"))
+    ]
+    labels_to_sync = [
+        key_to_label[key]
+        for key in selected_keys
+        if key in key_to_label
+    ]
+    load_selected = st.button(
+        "Load checked projects into audit",
+        disabled=not bool(labels_to_sync),
+        use_container_width=True,
+    )
+
+    if load_selected and labels_to_sync:
+        stage_projects = []
+        progress = st.progress(0)
+        for index, label in enumerate(labels_to_sync, start=1):
+            survey_key = survey_options.get(label, "")
+            if not survey_key:
+                stage_projects.append(
+                    {
+                        "Project": label,
+                        "Status": "Skipped",
+                        "Message": "Missing Snowflake SURVEY_KEY.",
+                    }
+                )
+                continue
+            try:
+                with st.spinner(f"Loading {label} from Snowflake..."):
+                    raw_df = run_survey_query(session, survey_key)
+                    stage_projects.append(
+                        prepare_snowflake_stage_project(label, survey_key, raw_df)
+                    )
+            except Exception as exc:
+                stage_projects.append(
+                    {
+                        "Project": label,
+                        "Status": "Error",
+                        "Message": str(exc),
+                    }
+                )
+            progress.progress(index / len(labels_to_sync))
+
+        st.session_state[SNOWFLAKE_BULK_STAGE_SESSION_KEY] = stage_projects
+        st.session_state[SNOWFLAKE_ASSIGNMENT_EDITOR_VERSION_SESSION_KEY] = (
+            st.session_state.get(SNOWFLAKE_ASSIGNMENT_EDITOR_VERSION_SESSION_KEY, 0) + 1
+        )
+
+    stage_projects = st.session_state.get(SNOWFLAKE_BULK_STAGE_SESSION_KEY, [])
+    if stage_projects:
+        render_snowflake_assignment_review(stage_projects, refresh_existing)
+    elif not new_labels:
+        st.caption("No new Snowflake projects are waiting to load.")
+
+
 def norm_history_option_label(entry: dict) -> str:
     return (
         f"{entry.get('created_at', NOT_AVAILABLE)} | "
@@ -7847,7 +10440,7 @@ def render_saved_datasets_tab() -> None:
     if rules is None or source_data is None:
         st.warning(
             "This saved dataset was created before editable rules were stored. "
-            "Re-save or replace the dataset from the original upload to enable rule edits."
+            "Re-save or replace the dataset from the original Snowflake project to enable rule edits."
         )
         return
 
@@ -7915,6 +10508,7 @@ def render_saved_datasets_tab() -> None:
         num_rows="fixed",
         column_config={
             "Include": st.column_config.CheckboxColumn("Include", width="small"),
+            "Filter": st.column_config.CheckboxColumn("Filter", width="small"),
             "Source variable": st.column_config.TextColumn(
                 "Source variable",
                 disabled=True,
@@ -8030,7 +10624,7 @@ def render_saved_norm_tables_review() -> None:
     st.subheader("Saved norm tables")
     st.caption(
         "These tables recalculate against the saved norms database as one combined "
-        "read. Upload a workbook only when you want to audit and add or replace a dataset."
+        "read. Load a Snowflake project only when you want to audit and add or replace a dataset."
     )
     saved_records = load_norm_database_manifest()
 
@@ -8170,6 +10764,486 @@ def render_norm_table_with_chart(table: pd.DataFrame) -> None:
     render_norm_bar_chart(table)
 
 
+def _survey_name_from_label(label: str) -> str:
+    """Strip the trailing ` [KEY]` that build_survey_options appends."""
+    return label.rsplit(" [", 1)[0].strip()
+
+
+def _matrix_statement(question_text: str) -> str:
+    """Pull the per-row statement from a matrix question's text, e.g.
+    '...Please select one option per row. - is stylish / fashionable - Label'
+    -> 'is stylish / fashionable'. Returns '' when there is no row statement."""
+    text = re.sub(r"\s+", " ", str(question_text or "").strip())
+    text = re.sub(r"\s*-\s*Label\s*$", "", text, flags=re.IGNORECASE).strip()
+    if " - " in text:
+        return text.split(" - ")[-1].strip()
+    return ""
+
+
+def autopopulate_study(result) -> dict:
+    """Shared auto-population path used by the Dashboard and bulk add. Derives
+    control/test, classifies every candidate via the gate->catalog->promote path,
+    and builds the norm tables. Returns a dict (with 'error' on failure)."""
+    data = result.cleaned_df
+    if data is None or data.empty:
+        return {"error": "This study returned no respondent rows."}
+
+    question_labels = result.question_labels
+    question_text_labels = result.question_text_labels
+    columns = list(data.columns)
+    group_column = result.cell_column or columns[default_group_column_index(columns)]
+    group_series = (
+        data[group_column].map(normalize_answer) if group_column in data.columns else pd.Series(dtype=object)
+    )
+    control_label, test_label = infer_control_test_labels(
+        group_series.dropna().drop_duplicates().tolist()
+    )
+    if not control_label or not test_label or control_label == test_label:
+        return {"error": f"Could not detect distinct control/test groups (group column: `{group_column}`)."}
+
+    candidates = snowflake_review_candidate_questions(data, group_column, question_labels)
+    open_end_cols = result.open_end_columns
+    embedded_cols = result.embedded_columns
+
+    classified = []
+    for column in candidates:
+        label = question_labels.get(column, column)
+        question_text = question_text_labels.get(column, "")
+        options = data[column].map(normalize_answer).dropna().drop_duplicates().tolist()
+        status, canonical, qtype, box, denom = classify_question(
+            label, question_text, options,
+            has_defined_options=column not in open_end_cols,
+            is_embedded=column in embedded_cols,
+        )
+        classified.append((column, question_text, label, status, canonical, qtype, box, denom))
+
+    canonical_counts: dict[str, int] = {}
+    for _, _, _, status, canonical, _, _, _ in classified:
+        if status.startswith("norm"):
+            canonical_counts[canonical] = canonical_counts.get(canonical, 0) + 1
+
+    included_mappings: dict[str, str] = {}
+    norm_questions: list[str] = []
+    box_score_settings: dict[str, list[str]] = {}
+    question_type_settings: dict[str, str] = {}
+    denominator_settings: dict[str, str] = {}
+    n_recognized = n_by_label = 0
+    excluded_labels: list[str] = []
+
+    for column, question_text, label, status, canonical, qtype, box, denom in classified:
+        if not status.startswith("norm"):
+            excluded_labels.append(label)
+            continue
+        name = canonical
+        if canonical_counts.get(canonical, 0) > 1:
+            statement = _matrix_statement(question_text)
+            if statement:
+                name = f"{canonical}: {statement}"
+        included_mappings[column] = name
+        norm_questions.append(column)
+        if box:
+            box_score_settings[column] = [box]
+        elif qtype == "Scale / Likert":
+            box_score_settings[column] = ["T2B"]
+        else:
+            box_score_settings[column] = []
+        question_type_settings[column] = qtype or "Single-Select"
+        denominator_settings[column] = denom or DEFAULT_DENOMINATOR
+        if status == "norm:catalog":
+            n_recognized += 1
+        else:
+            n_by_label += 1
+
+    tables = {}
+    if norm_questions:
+        tables = build_norm_tables(
+            data, norm_questions, included_mappings, group_column, control_label, test_label,
+            denominator_settings, False, ";", {}, question_labels,
+            box_score_settings, {}, question_type_settings, {}, {},
+        )
+
+    return {
+        "data": data,
+        "group_column": group_column,
+        "control_label": control_label,
+        "test_label": test_label,
+        "group_series": group_series,
+        "classified": classified,
+        "included_mappings": included_mappings,
+        "norm_questions": norm_questions,
+        "tables": tables,
+        "n_recognized": n_recognized,
+        "n_by_label": n_by_label,
+        "excluded_labels": excluded_labels,
+    }
+
+
+def _cell_to_int(value) -> int | None:
+    text = normalize_answer(value)
+    if not text:
+        return None
+    digits = re.sub(r"[^0-9]", "", text)
+    return int(digits) if digits else None
+
+
+def study_summary_records(tables: dict, study_key: str, study_name: str,
+                          family: str, methodology: str) -> list[dict]:
+    """Flatten built norm tables into per-(metric, row) summary records for the pool."""
+    meta = norm_pool.parse_study_metadata(study_name)
+    records: list[dict] = []
+    for table_key, table in tables.items():
+        metric = table_key.split("__", 1)[0]
+        rows = table.to_dict("records")
+        control_n = test_n = None
+        for row in rows:
+            label = (normalize_answer(row.get("Response option")) or "")
+            if label.lower().startswith("base size"):
+                control_n = _cell_to_int(row.get("Control"))
+                test_n = _cell_to_int(row.get("Test"))
+                break
+        order = 0
+        for row in rows:
+            label = normalize_answer(row.get("Response option")) or ""
+            if not label or label.lower().startswith("base size"):
+                continue
+            control_pct = parse_percent_points(row.get("Control"))
+            test_pct = parse_percent_points(row.get("Test"))
+            if control_pct is None or test_pct is None:
+                continue
+            lift = parse_lift_points(row.get("Lift"))
+            if lift is None:
+                lift = test_pct - control_pct
+            records.append({
+                "study_key": study_key,
+                "study_name": study_name,
+                "family": family,
+                "methodology": methodology,
+                "quarter": meta["quarter"],
+                "year": meta["year"],
+                "metric": metric,
+                "row": label,
+                "order": order,
+                "control_pct": round(control_pct),
+                "test_pct": round(test_pct),
+                "lift": round(lift),
+                "control_n": control_n,
+                "test_n": test_n,
+                "significant": normalize_answer(row.get("Significance result")).lower() == "significant",
+            })
+            order += 1
+    return records
+
+
+def render_dashboard() -> None:
+    """Single-study dashboard: pick a Meta study, auto-populate it, show norm
+    tables + charts. No manual audit — classification is fully automatic."""
+    st.subheader("Study dashboard")
+
+    session = get_snowflake_session()
+    if session is None:
+        st.warning(
+            "No Snowflake connection. Add Snowflake credentials (or sign in via SSO) "
+            "to load studies."
+        )
+        return
+
+    try:
+        survey_options = build_survey_options(load_available_surveys(session))
+    except Exception as exc:  # noqa: BLE001 - surface any connection/query error
+        st.error(f"Could not load studies from Snowflake: {exc}")
+        return
+
+    meta_studies = []
+    for label, key in survey_options.items():
+        if not key:
+            continue
+        name = _survey_name_from_label(label)
+        cls = classify_meta_study(name)
+        if cls.is_meta:
+            meta_studies.append((cls.family, name, label, key, cls.methodology))
+    if not meta_studies:
+        st.info("No Meta studies found in Snowflake.")
+        return
+    meta_studies.sort(key=lambda row: (row[0], row[1]))
+
+    families = sorted({row[0] for row in meta_studies})
+    family_choice = st.selectbox("Brand", ["All brands", *families])
+    if family_choice != "All brands":
+        meta_studies = [row for row in meta_studies if row[0] == family_choice]
+
+    display_to_study = {
+        f"{family} · {name}  ({methodology})": (label, key)
+        for family, name, label, key, methodology in meta_studies
+    }
+    choice = st.selectbox(
+        "Select a study",
+        ["— select a study —", *display_to_study.keys()],
+    )
+    if choice not in display_to_study:
+        st.caption(f"{len(meta_studies)} studies in scope.")
+        return
+
+    selected_label, selected_key = display_to_study[choice]
+
+    cache = st.session_state.setdefault("_dashboard_ingest_cache", {})
+    if selected_key not in cache:
+        with st.spinner("Loading study from Snowflake…"):
+            raw_df = run_survey_query(session, selected_key)
+            cache[selected_key] = ingest_snowflake_dataframe(raw_df, selected_label)
+    result = cache[selected_key]
+
+    auto = autopopulate_study(result)
+    if auto.get("error"):
+        st.error(auto["error"])
+        return
+    data = auto["data"]
+    classified = auto["classified"]
+    included_mappings = auto["included_mappings"]
+    norm_questions = auto["norm_questions"]
+    tables = auto["tables"]
+    group_series = auto["group_series"]
+    control_label = auto["control_label"]
+    test_label = auto["test_label"]
+    excluded_labels = auto["excluded_labels"]
+
+    cls = classify_meta_study(_survey_name_from_label(selected_label))
+    n_control = int((group_series == control_label).sum())
+    n_test = int((group_series == test_label).sum())
+    col_a, col_b, col_c, col_d = st.columns(4)
+    col_a.metric("Family", cls.family)
+    col_b.metric("Methodology", cls.methodology)
+    col_c.metric("Control n", f"{n_control:,}")
+    col_d.metric("Test n", f"{n_test:,}")
+
+    st.caption(
+        f"Auto-populated **{len(norm_questions)}** norms "
+        f"({auto['n_recognized']} recognized, {auto['n_by_label']} by label) · "
+        f"**{len(excluded_labels)}** excluded (filters / screeners / open-ends)"
+    )
+
+    active_overrides = load_overrides()
+    with st.expander(
+        f"Review & adjust classification — {len(norm_questions)} norms, {len(excluded_labels)} excluded",
+        expanded=False,
+    ):
+        st.caption(
+            "Overrides are saved as reusable rules and apply to this variable in "
+            "every study. Use them when something excluded is actually needed, or a "
+            "norm should be dropped."
+        )
+
+        excluded_rows = [row for row in classified if not row[3].startswith("norm")]
+        if excluded_rows:
+            st.markdown("**Excluded — include if actually needed**")
+            for column, question_text, label, status, canonical, qtype, box, denom in excluded_rows:
+                reason = status.split(":", 1)[1]
+                left, right = st.columns([4, 1])
+                left.write(f"{label}  ·  _{reason}_")
+                if right.button("Include", key=f"ovr_inc_{column}"):
+                    options = data[column].map(normalize_answer).dropna().drop_duplicates().tolist()
+                    archetype, _ = detect_scale_archetype(options)
+                    save_override(label, {
+                        "action": "norm",
+                        "canonical": label,
+                        "type": "Scale / Likert" if archetype else "Multi-Select",
+                        "box": "T2B" if archetype else None,
+                    })
+                    st.rerun()
+
+        st.markdown("**Norms — exclude if it should not be a norm**")
+        for column, question_text, label, status, canonical, qtype, box, denom in classified:
+            if not status.startswith("norm"):
+                continue
+            tag = "by label" if status == "norm:promoted" else ("override" if status == "norm:override" else "recognized")
+            left, right = st.columns([4, 1])
+            left.write(f"{included_mappings.get(column, canonical)}  ·  _{qtype} · {tag}_")
+            if right.button("Exclude", key=f"ovr_exc_{column}"):
+                save_override(label, {"action": "exclude"})
+                st.rerun()
+
+        if active_overrides:
+            st.divider()
+            st.caption(f"{len(active_overrides)} active override rule(s) in effect.")
+            if st.button("Clear all override rules"):
+                clear_overrides()
+                st.rerun()
+
+    already_saved = selected_key in norm_pool.saved_study_keys()
+    save_left, save_right = st.columns([3, 1])
+    save_left.caption(
+        f"Already in the **{cls.family}** norm pool — saving replaces it."
+        if already_saved
+        else f"Save this study into the **{cls.family}** norm pool."
+    )
+    if save_right.button("Save to norm pool", disabled=not norm_questions, key="save_study_pool"):
+        records = study_summary_records(
+            tables, selected_key, _survey_name_from_label(selected_label),
+            cls.family, cls.methodology,
+        )
+        total = norm_pool.save_records(records)
+        st.success(
+            f"Saved {len(records)} metric rows. The {cls.family} pool now holds {total} total records."
+        )
+
+    if not norm_questions:
+        st.warning("No norm metrics were recognized in this study.")
+        return
+
+    export_tables: dict[str, pd.DataFrame] = {}
+    for table_key, table in tables.items():
+        name = table_key.split("__", 1)[0]
+        base = name
+        suffix = 2
+        while name in export_tables:
+            name = f"{base} ({suffix})"
+            suffix += 1
+        export_tables[name] = table
+
+    st.download_button(
+        "Download these tables + charts (Excel)",
+        data=norm_tables_to_excel(export_tables),
+        file_name=f"{_survey_name_from_label(selected_label).replace(' ', '_')}_{NORM_EXPORT_VERSION}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="dl_dashboard_tables",
+    )
+
+    for name, table in export_tables.items():
+        st.markdown(f"#### {name}")
+        render_norm_table_with_chart(table)
+
+
+def norm_pool_tables(family: str) -> dict[str, pd.DataFrame]:
+    """Build per-metric norm tables for a brand in the SAME shape as the Dashboard
+    (Response option / Control / Test / Lift / Significance result), using the
+    averaged per-study values, so they render identically and export the same way."""
+    aggregated = norm_pool.aggregate(family)
+    by_metric: dict[str, list[dict]] = {}
+    for row in aggregated:
+        by_metric.setdefault(row["metric"], []).append(row)
+
+    tables: dict[str, pd.DataFrame] = {}
+    for metric, rows in by_metric.items():
+        rows = sorted(rows, key=lambda r: (r.get("order", 999), r["row"]))
+        n_studies = max((r["n_studies"] for r in rows), default=0)
+        ctrl_n = round(max((r["avg_control_n"] for r in rows), default=0))
+        test_n = round(max((r["avg_test_n"] for r in rows), default=0))
+        out_rows = [{
+            "Response option": f"Base size ({n_studies} studies)",
+            "Control": f"{ctrl_n:,}",
+            "Test": f"{test_n:,}",
+            "Lift": NOT_AVAILABLE,
+            "Significance result": NOT_TESTED,
+        }]
+        for r in rows:
+            majority_sig = r["n_studies"] > 0 and r["n_significant"] * 2 >= r["n_studies"]
+            out_rows.append({
+                "Response option": r["row"],
+                "Control": f"{round(r['avg_control'])}%",
+                "Test": f"{round(r['avg_test'])}%",
+                "Lift": f"{r['mean_lift']:+.0f}pts",
+                "Significance result": "Significant" if majority_sig else "Not significant",
+            })
+        tables[metric] = pd.DataFrame(out_rows)
+    return tables
+
+
+def render_norm_pool() -> None:
+    """Per-brand norms database: bulk-add studies into a brand's pool and view the
+    averaged norms (mean of per-study lifts, with distribution)."""
+    st.subheader("Norms database")
+    session = get_snowflake_session()
+
+    meta_by_family: dict[str, list[tuple[str, str, str]]] = {}
+    if session is not None:
+        try:
+            options = build_survey_options(load_available_surveys(session))
+        except Exception as exc:  # noqa: BLE001
+            options = {}
+            st.warning(f"Could not load the study list from Snowflake: {exc}")
+        for label, key in options.items():
+            if not key:
+                continue
+            classification = classify_meta_study(_survey_name_from_label(label))
+            if classification.is_meta:
+                meta_by_family.setdefault(classification.family, []).append(
+                    (label, key, classification.methodology)
+                )
+
+    all_families = sorted(set(meta_by_family) | set(norm_pool.families_in_pool()))
+    if not all_families:
+        st.info("No Meta studies available, and nothing saved yet.")
+        return
+
+    brand = st.selectbox("Brand", all_families, key="norm_pool_brand")
+    studies = meta_by_family.get(brand, [])
+    saved_keys = norm_pool.saved_study_keys(brand)
+    n_unsaved = sum(1 for _, key, _ in studies if key not in saved_keys)
+    st.caption(
+        f"{len(studies)} studies in {brand} · {len(saved_keys)} saved · {n_unsaved} not yet added"
+    )
+
+    add_col, remove_col = st.columns(2)
+    if add_col.button(
+        f"Bulk add all {brand} studies", disabled=session is None or not studies, key="bulk_add_brand"
+    ):
+        progress = st.progress(0.0)
+        status = st.empty()
+        added = 0
+        failures: list[tuple[str, str]] = []
+        for index, (label, key, methodology) in enumerate(studies):
+            status.write(f"Processing {label} …")
+            try:
+                ingest = ingest_snowflake_dataframe(run_survey_query(session, key), label)
+                auto = autopopulate_study(ingest)
+                if auto.get("error") or not auto["tables"]:
+                    failures.append((label, auto.get("error", "no norm metrics")))
+                else:
+                    records = study_summary_records(
+                        auto["tables"], key, _survey_name_from_label(label), brand, methodology
+                    )
+                    norm_pool.save_records(records)
+                    added += 1
+            except Exception as exc:  # noqa: BLE001
+                failures.append((label, str(exc)[:120]))
+            progress.progress((index + 1) / len(studies))
+        status.write(f"Done — added {added} of {len(studies)} studies.")
+        if failures:
+            with st.expander(f"{len(failures)} could not be added"):
+                for label, reason in failures:
+                    st.write(f"- {label}: {reason}")
+
+    if remove_col.button(
+        f"Remove all {brand} studies from pool", disabled=not saved_keys, key="remove_brand"
+    ):
+        for key in list(saved_keys):
+            norm_pool.remove_study(key)
+        st.rerun()
+
+    pool_tables = norm_pool_tables(brand)
+    if not pool_tables:
+        st.info(f"No saved norms for {brand} yet — use Bulk add above or save a study from the Dashboard.")
+        return
+
+    st.markdown(f"#### {brand} norms — average of per-study lifts")
+    st.download_button(
+        "Download these norm tables + charts (Excel)",
+        data=norm_tables_to_excel(pool_tables),
+        file_name=f"{brand.replace(' ', '_')}_norms_{NORM_EXPORT_VERSION}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"dl_norm_pool_{brand}",
+    )
+    for metric, metric_table in pool_tables.items():
+        st.subheader(str(metric))
+        render_norm_table_with_chart(metric_table.reset_index(drop=True))
+
+    saved_studies = sorted({
+        record["study_name"] for record in norm_pool.load_records() if record.get("family") == brand
+    })
+    with st.expander(f"Saved studies in {brand} ({len(saved_studies)})"):
+        for name in saved_studies:
+            st.write(f"- {name}")
+
+
 def main() -> None:
     st.set_page_config(
         page_title="BLS Norms Database",
@@ -8179,7 +11253,7 @@ def main() -> None:
     apply_bls_theme()
     render_bls_header()
 
-    audit_tab, mapping_tab, norms_tab, saved_datasets_tab = st.tabs(
+    dashboard_tab, add_studies_tab, norms_db_tab, settings_tab = st.tabs(
         PAGE_NAMES
     )
 
@@ -8189,6 +11263,7 @@ def main() -> None:
     excel_file = None
     data_sheet = None
     data = None
+    snowflake_survey_key = None
     label_sheet = NO_LABEL_SHEET
     review_saved_norms = st.session_state.get("review_saved_norms_mode", False)
     data_layout = SMART_TABLES_LAYOUT
@@ -8207,6 +11282,7 @@ def main() -> None:
     prior_norm_rules = load_saved_norm_rule_history()
     box_score_settings: dict[str, list[str]] = {}
     question_type_settings: dict[str, str] = {}
+    filter_settings: dict[str, bool] = {}
     response_choice_settings: dict[str, dict] = {}
     structure_question_type_settings: dict[str, str] = {}
     duplicate_norm_mappings: dict[str, str] = {}
@@ -8225,17 +11301,27 @@ def main() -> None:
     split_multi_select = False
     delimiter = ";"
 
-    with audit_tab:
-        render_page_navigation(0, review_saved_norms)
-        st.subheader("Survey Question Audit")
+    with add_studies_tab:
+        render_update_banner()
+        render_page_navigation(1, review_saved_norms)
+        st.subheader("Snowflake setup")
         st.write(
-            "Upload a workbook, confirm the control/test setup, then review "
-            "which norm or benchmark each question should map to."
+            "Bulk load Snowflake projects, review the unique question assignments, "
+            "then save reviewed projects into the norms database."
         )
 
+        render_snowflake_sync_controls(load_norm_database_manifest())
+        if st.session_state.get("snowflake_sync_results"):
+            st.markdown("**Last save results**")
+            render_vn_table(
+                pd.DataFrame(st.session_state["snowflake_sync_results"]).fillna(
+                    NOT_AVAILABLE
+                )
+            )
+
         review_saved_norms = st.checkbox(
-            "Review saved norms without uploading a workbook",
-            help="Use this when you want to inspect saved norm, denominator, and box-score decisions without updating them from a new workbook.",
+            "Review saved norms without loading a Snowflake project",
+            help="Use this when you want to inspect saved norm, denominator, and box-score decisions without updating them from a Snowflake project.",
             key="review_saved_norms_mode",
         )
 
@@ -8246,47 +11332,8 @@ def main() -> None:
             response_choice_settings = saved_response_choice_settings
             included_mappings = included_norm_mappings(norm_mappings)
             norm_questions = list(included_mappings.keys())
-        else:
-            uploaded_file = st.file_uploader(
-                "Survey Excel workbook",
-                type=["xlsx", "xlsm", "xls"],
-                key=UPLOAD_WORKBOOK_SESSION_KEY,
-                on_change=cache_uploaded_workbook_in_session,
-            )
 
-            if uploaded_file is not None:
-                uploaded_file_name = uploaded_file.name
-                workbook_bytes, excel_file = read_excel_workbook(uploaded_file)
-                if workbook_bytes is not None:
-                    st.session_state[ACTIVE_WORKBOOK_NAME_SESSION_KEY] = uploaded_file_name
-                    st.session_state[ACTIVE_WORKBOOK_BYTES_SESSION_KEY] = workbook_bytes
-            else:
-                active_workbook = active_uploaded_workbook_from_session()
-                if active_workbook is not None:
-                    uploaded_file_name, workbook_bytes = active_workbook
-                    try:
-                        excel_file = pd.ExcelFile(BytesIO(workbook_bytes))
-                    except Exception as exc:
-                        st.error(f"Could not read Excel workbook: {exc}")
-                        clear_uploaded_workbook_session()
-                        workbook_bytes = None
-                        excel_file = None
-
-            if workbook_bytes is None or excel_file is None:
-                st.info("Upload a workbook to begin setup, or use the saved-norm review option above.")
-            else:
-                st.caption(f"Workbook loaded: `{uploaded_file_name}`")
-
-        if not review_saved_norms and workbook_bytes is not None and excel_file is not None:
-            data_sheet = st.selectbox("Respondent data sheet", excel_file.sheet_names)
-            data_layout = SMART_TABLES_LAYOUT
-
-            respondent_sheet = read_respondent_sheet(workbook_bytes, data_sheet, data_layout)
-            if respondent_sheet is None:
-                st.stop()
-
-            data = respondent_sheet.dataframe
-            question_labels.update(respondent_sheet.question_labels)
+        if not review_saved_norms and data is not None:
 
             if data is None or data.empty:
                 st.warning("The selected respondent data sheet is empty or unavailable.")
@@ -8307,16 +11354,12 @@ def main() -> None:
                     with st.expander("Metadata variables defaulted NA", expanded=False):
                         st.write(", ".join(str(column) for column in respondent_sheet.metadata_columns))
 
-                label_sheet, response_labels, label_question_labels = auto_detect_response_labels(
-                    workbook_bytes,
-                    excel_file,
-                    data_sheet,
-                )
-                question_labels.update(label_question_labels)
+                label_sheet = "Snowflake"
 
-                upload_duplicate_probe = norm_database_duplicate_probe_for_data(
-                    workbook_bytes,
+                upload_duplicate_probe = norm_database_duplicate_probe_for_data_source(
+                    "snowflake",
                     uploaded_file_name,
+                    snowflake_survey_key,
                     data_sheet,
                     data,
                     question_labels,
@@ -8339,7 +11382,7 @@ def main() -> None:
                     ) = norm_rule_settings_from_rules(duplicate_saved_rules)
                     st.warning(
                         "Dataset already added to norms. Saved setup has been loaded "
-                        "as defaults for this upload."
+                        "as defaults for this project."
                     )
                     st.caption(duplicate_match_label(upload_duplicate_match))
 
@@ -8379,9 +11422,10 @@ def main() -> None:
                     key=f"upload_respondent_id_{uploaded_file_name}_{data_sheet}",
                     current_column=saved_respondent_id_column,
                 )
-                upload_duplicate_probe = norm_database_duplicate_probe_for_data(
-                    workbook_bytes,
+                upload_duplicate_probe = norm_database_duplicate_probe_for_data_source(
+                    "snowflake",
                     uploaded_file_name,
+                    snowflake_survey_key,
                     data_sheet,
                     data,
                     question_labels,
@@ -8404,7 +11448,7 @@ def main() -> None:
                     ) = norm_rule_settings_from_rules(duplicate_saved_rules)
                     st.warning(
                         "Dataset already added to norms. Saved setup has been loaded "
-                        "as defaults for this upload."
+                        "as defaults for this project."
                     )
                     st.caption(duplicate_match_label(upload_duplicate_match))
 
@@ -8507,7 +11551,7 @@ def main() -> None:
                     "The app only suggests norms that already exist. If no saved norm "
                     "is similar enough, the suggestion is NA and the norm is set to Blank "
                     "so you can choose an existing norm, mark it NA, type a new norm "
-                    "name, or use the uploaded variable name."
+                    "name, or use the Snowflake variable name."
                 )
 
                 upload_saved_norm_mappings = {
@@ -8584,7 +11628,10 @@ def main() -> None:
 
                 edited_audit = st.data_editor(
                     audit_frame,
-                    key=f"norm_audit_editor_{st.session_state.norm_audit_editor_version}",
+                    key=(
+                        f"norm_audit_editor_{RESPONSE_CHOICE_REVIEW_VERSION}_"
+                        f"{st.session_state.norm_audit_editor_version}"
+                    ),
                     use_container_width=True,
                     hide_index=True,
                     num_rows="fixed",
@@ -8603,6 +11650,11 @@ def main() -> None:
                             "Question Text",
                             disabled=True,
                             width=420,
+                        ),
+                        "Filter": st.column_config.CheckboxColumn(
+                            "Filter",
+                            help="Expose this variable as a saved-norm filter.",
+                            width="small",
                         ),
                         "Question Type": st.column_config.SelectboxColumn(
                             "Question Type",
@@ -8624,7 +11676,7 @@ def main() -> None:
                         ),
                         "Use variable name": st.column_config.CheckboxColumn(
                             "Use variable name",
-                            help="Use the uploaded variable name as the norm name.",
+                            help="Use the Snowflake variable name as the norm name.",
                             width=140,
                         ),
                         "Custom norm/benchmark": st.column_config.TextColumn(
@@ -8667,12 +11719,18 @@ def main() -> None:
                 norm_mappings = normalize_norm_audit_editor(edited_audit)
                 box_score_settings = normalize_box_score_audit_editor(edited_audit)
                 question_type_settings = normalize_question_type_audit_editor(edited_audit)
+                filter_settings = normalize_filter_audit_editor(edited_audit)
                 st.session_state.norm_audit_pending_box_score_settings = box_score_settings
                 st.session_state.norm_audit_pending_question_type_settings = question_type_settings
                 included_mappings = included_norm_mappings(norm_mappings)
                 norm_questions = list(included_mappings.keys())
+                filter_questions = [
+                    question
+                    for question, is_filter in filter_settings.items()
+                    if is_filter
+                ]
 
-                metric_included, metric_excluded, metric_box_rows = st.columns(3)
+                metric_included, metric_excluded, metric_box_rows, metric_filters = st.columns(4)
                 metric_included.metric("Included in norms", f"{len(norm_questions):,}")
                 metric_excluded.metric(
                     "Marked NA",
@@ -8682,12 +11740,18 @@ def main() -> None:
                     "Box score rows selected",
                     f"{sum(len(box_score_settings.get(question, [])) for question in norm_questions):,}",
                 )
+                metric_filters.metric("Filters", f"{len(filter_questions):,}")
 
-                if norm_questions:
+                response_choice_questions = ordered_unique(norm_questions + filter_questions)
+                response_choice_mappings = {
+                    question: included_mappings.get(question, question)
+                    for question in response_choice_questions
+                }
+                if response_choice_questions:
                     response_choice_settings = render_response_choice_review(
                         data,
-                        norm_questions,
-                        included_mappings,
+                        response_choice_questions,
+                        response_choice_mappings,
                         response_labels,
                         question_labels,
                         question_type_settings,
@@ -8699,8 +11763,8 @@ def main() -> None:
                     )
                     data, response_labels = apply_response_choice_settings_to_upload(
                         data,
-                        norm_questions,
-                        included_mappings,
+                        response_choice_questions,
+                        response_choice_mappings,
                         response_labels,
                         question_labels,
                         question_type_settings,
@@ -8729,7 +11793,7 @@ def main() -> None:
                         "page so each metric is measured consistently."
                     )
                     audit_consistency_confirmed = st.checkbox(
-                        "Confirm this standards change for this upload",
+                        "Confirm this standards change for this project",
                         key=f"norm_audit_consistency_confirmed_{audit_signature}",
                     )
 
@@ -8755,7 +11819,7 @@ def main() -> None:
                 if not norm_questions:
                     st.info("At least one question must map to a norm or benchmark before tables can be calculated.")
 
-        render_page_navigation(0, review_saved_norms)
+        render_page_navigation(1, review_saved_norms)
 
     settings = load_denominator_settings()
     selected_denominators: dict[str, str] = {}
@@ -8769,8 +11833,13 @@ def main() -> None:
         and bool(norm_questions)
     )
 
-    with mapping_tab:
-        render_page_navigation(1, review_saved_norms)
+    with settings_tab:
+        render_update_banner()
+        render_page_navigation(3, review_saved_norms)
+        st.caption(
+            "Standardization settings. Denominators shown here; box scores, "
+            "question types, and norm mappings are edited during Add Studies."
+        )
         st.subheader("Denominator settings")
         if review_saved_norms:
             st.info(
@@ -8808,13 +11877,16 @@ def main() -> None:
                 settings = load_denominator_settings()
                 st.success("Denominator settings saved.")
 
-        render_page_navigation(1, review_saved_norms)
+        render_page_navigation(3, review_saved_norms)
 
-    with norms_tab:
+    with norms_db_tab:
+        render_update_banner()
         render_page_navigation(2, review_saved_norms)
+        render_norm_pool()
+        st.divider()
         if not review_saved_norms and data is not None and not setup_complete:
             st.info(
-                "Complete the Survey Question Audit to enable saving this upload. "
+                "Complete the Survey Question Audit to enable saving this Snowflake project. "
                 "The saved norms database is shown below."
             )
         elif not review_saved_norms and setup_complete:
@@ -8828,7 +11900,7 @@ def main() -> None:
                 )
                 for question in norm_questions
             }
-            if workbook_bytes is not None and data_sheet is not None:
+            if data is not None and data_sheet is not None:
                 full_tables = build_norm_tables(
                     data,
                     norm_questions,
@@ -8847,9 +11919,10 @@ def main() -> None:
                     saved_question_type_settings,
                     response_choice_settings,
                 )
-                database_record = norm_database_record_for_upload(
-                    workbook_bytes,
+                database_record = norm_database_record_for_data_source(
+                    "snowflake",
                     uploaded_file_name,
+                    snowflake_survey_key,
                     data_sheet,
                     data,
                     group_column,
@@ -8878,25 +11951,30 @@ def main() -> None:
                     question_type_settings,
                     saved_question_type_settings,
                     response_choice_settings,
+                    filter_settings,
                 )
                 render_norm_database_save_controls(
                     database_record,
                     full_tables,
                     data,
                     database_rules,
-                    workbook_bytes,
+                    None,
                     audit_consistency_issues,
                     audit_consistency_confirmed,
                 )
 
         render_saved_norm_tables_review()
 
+        st.divider()
+        render_saved_datasets_tab()
+
         render_page_navigation(2, review_saved_norms)
 
-    with saved_datasets_tab:
-        render_page_navigation(3, review_saved_norms)
-        render_saved_datasets_tab()
-        render_page_navigation(3, review_saved_norms)
+    with dashboard_tab:
+        render_update_banner()
+        render_page_navigation(0, review_saved_norms)
+        render_dashboard()
+        render_page_navigation(0, review_saved_norms)
 
 
 if __name__ == "__main__":

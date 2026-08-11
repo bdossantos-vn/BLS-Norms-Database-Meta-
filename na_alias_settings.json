@@ -4,6 +4,8 @@
   "category_interest",
   "distribution_channel",
   "distributionchannel",
+  "do_you_recall_seeing_any_influencer_ads_for_oakley_meta_in_the_last_14_days",
+  "does_meta_more_often_lead_or_follow_other_companies_in_developing_and_sharing_new_technologies",
   "duration_in_seconds",
   "end_date",
   "enddate",
@@ -49,6 +51,7 @@
   "start_date",
   "startdate",
   "status",
+  "tech_leadership",
   "user_language",
   "userlanguage",
   "what_types_of_content_do_you_consume_online_please_select_all_that_apply"

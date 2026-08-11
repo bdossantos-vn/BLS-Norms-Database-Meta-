@@ -1,0 +1,13 @@
+{
+  "non_meta_prefixes": ["Zillow"],
+  "families": [
+    { "name": "Ray-Ban Meta", "prefixes": ["RBMCP", "RBMA", "RBM"] },
+    { "name": "Oakley Meta", "prefixes": ["OOM", "OM"] },
+    { "name": "Meta Quest", "prefixes": ["MQCP", "MQA", "MQ"] },
+    { "name": "Facebook", "prefixes": ["FoA FB", "FoA", "FB"] },
+    { "name": "HoM", "prefixes": ["HoM"] },
+    { "name": "MRDB", "prefixes": ["MRBD", "MRDB"] },
+    { "name": "Meta Store", "prefixes": ["Meta Store"] },
+    { "name": "Meta AI", "prefixes": ["Meta AI"] }
+  ]
+}
